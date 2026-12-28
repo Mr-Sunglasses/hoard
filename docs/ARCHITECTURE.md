@@ -6,7 +6,7 @@ Hoard is one Rust program (Axum + Tokio) with the web UI built in. There's no da
 Browser ──JSON──▶ Hoard ──▶ Hugging Face API
                     │
                     ├──▶ downloads: 4 files at a time ──▶ /models/<org>__<name>/
-                    └──▶ reads and writes ─────────────▶ /models, /config/{hf_token,jobs.json}
+                    └──▶ reads and writes ─────────────▶ /models, /config/{hf_token,jobs.json,upstream.json}
 ```
 
 ## Code map
@@ -21,6 +21,8 @@ src/
 ├── jobs.rs        download jobs: queue, retries, saved to /config/jobs.json
 ├── download.rs    fetching one file: resume, retry, verify
 ├── verify.rs      checking saved files against their checksums
+├── versions.rs    old versions: keep, restore, delete
+├── upstream.rs    the daily question to Hugging Face: updates, renames, removed models
 ├── claims.rs      one download, check or delete per model at a time
 ├── checksum.rs    SHA-256 and git blob ids
 ├── selection.rs   which files a selection covers
@@ -60,10 +62,11 @@ To work on the UI, leave that running and start `npm run dev` in `ui/`. It serve
 
 ## The models folder
 
-Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus two extras:
+Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus three extras:
 
 - `.hoard.json`: what Hoard downloaded. While a download runs, or after one fails, it has `"incomplete": true`, so the model shows as *unfinished* instead of looking healthy.
 - `.cache/hoard/`: partly downloaded files. Removed when the download finishes.
+- `.hoard-versions/<commit>/`: old versions, each a complete copy with its own `.hoard.json`.
 
 ```json
 {
@@ -83,7 +86,7 @@ Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus tw
 ```
 
 - `revision` is the branch you asked for; `sha` is the commit you have. Update checks compare the two.
-- `include` is the file selection (`null` means the whole repo). Downloading more files into a model merges them into it, so updates refresh everything.
+- `include` is the file selection (`null` means the whole repo). Downloading more files into a model merges them into it, so updates refresh everything. The model card and license files at the top of the repo (`README`, `LICENSE`, `NOTICE`, `USE_POLICY`…) are added to every selection.
 - `files` holds every selected file with the checksum it was verified against: `sha256:` for large (LFS) files, `git:` (the git blob id) for the rest. Models from before version 1.0 don't have it until their first **Check files** or update.
 
 The library is a scan of that folder, remembered for five minutes and redone whenever Hoard changes a model. Folders without `.hoard.json` are listed as *added by hand*. Hidden folders (like `.hf-home`, the Hugging Face cache) are skipped.
@@ -113,7 +116,26 @@ A running download stops if free space falls below half of `MIN_FREE_GB`, in cas
 
 **Restarts:** the job list is saved to `/config/jobs.json` on every status change, and at startup unfinished jobs are queued again, except ones that had started and whose folder has since been deleted. On `docker stop`, Hoard saves the list, freezes it so the interrupted downloads stay "unfinished" on disk, and stops them within a few seconds.
 
-**One thing at a time:** `claims.rs` makes sure a model is only being downloaded, checked or deleted, never two of those at once. A claim is released when the work ends, even if it crashes.
+**One thing at a time:** `claims.rs` makes sure a model is only being downloaded, checked, deleted or switched to another version, never two of those at once. A claim is released when the work ends, even if it crashes.
+
+## Old versions
+
+When an update starts, `versions.rs` first keeps the current version as `.hoard-versions/<commit>/`. The files in it are hard links: second names for the same data, so this is instant and takes no space. The download then puts new files in place by renaming them, which leaves the old data to the old version. Files that didn't change stay shared.
+
+- The copy is built under a temporary name and renamed when complete, so a crash never leaves half a version.
+- Only versions someone could use are kept: not a first download that never finished, nor the mix of two versions an interrupted update leaves (the one before it was kept already). If the update ends without changing anything, or loses nothing (it only adds files), there's no old version.
+- Files that left the repo are removed from the current version, since the old one has them.
+- **Going back** swaps the two, the same way and without internet. An update looks in the old versions before downloading: a file with the right checksum is taken from there.
+- **Repair** puts the good file into every version that shared the damaged one.
+- If the disk can't make hard links, the update fails before changing anything and says so. `KEEP_VERSIONS=0` turns all this off.
+
+## Watching Hugging Face
+
+`upstream.rs` asks about every model once per `CHECK_EVERY_HOURS`, one per second, starting a minute after launch at the earliest. Only repo ids and branch names are sent, with your token if there is one, like any other request to Hugging Face. The answers are kept in `/config/upstream.json`.
+
+A model counts as gone only if Hugging Face itself says it has no such repo. It gives the same answer for deleted and private repos, so Hoard can't tell which. Outages, rate limits, rejected tokens and answers from something in between (a proxy, a login page) change nothing. If the model comes back, the tag goes away.
+
+Hugging Face redirects renamed repos. The model stays in its folder, and the next update writes down the new name.
 
 ## Verifying files
 
@@ -172,7 +194,7 @@ Svelte 5 with runes, in TypeScript. Vite builds it to static files that go insid
 ## Known limits
 
 - Downloads use plain HTTPS, not Hugging Face's Xet protocol.
-- An update replaces the old revision.
-- Files deleted from a repo upstream stay on disk after an update.
+- Old versions need a disk with hard links. Editing a model file in place changes it in every version that shares it.
+- With `KEEP_VERSIONS=0`, files deleted from a repo upstream stay on disk after an update.
 - Library summaries are cached for 5 minutes, so changes made outside Hoard can take that long to show up (`GET /api/library?refresh=true` rescans at once). Whether the folders are writable is tested by writing a file, so once that passes it isn't tested again until a restart.
 - Search covers models only, not datasets or Spaces.

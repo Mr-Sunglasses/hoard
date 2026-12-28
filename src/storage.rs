@@ -4,6 +4,7 @@
 //! MODELS_DIR/<org>__<name>/              the repo's files, in their normal layout
 //! MODELS_DIR/<org>__<name>/.hoard.json   what Hoard downloaded (repo, commit, selection, checksums)
 //! MODELS_DIR/<org>__<name>/.cache/hoard/ unfinished files, kept so a download can resume
+//! MODELS_DIR/<org>__<name>/.hoard-versions/ older versions (see versions.rs)
 //! ```
 
 use std::{
@@ -27,10 +28,12 @@ use crate::{
     config::Config,
     error::{Error, Result},
     hub::RepoFile,
+    versions,
 };
 
 pub const META_FILE: &str = ".hoard.json";
 const CACHE_DIR: &str = ".cache";
+pub const VERSIONS_DIR: &str = ".hoard-versions";
 /// Folders changed outside Hoard are scanned again at most this often.
 const SUMMARY_LIFETIME: Duration = Duration::from_secs(300);
 
@@ -60,13 +63,13 @@ pub fn existing_model_dir(models_dir: &Path, name: &str) -> Result<PathBuf> {
 pub fn is_safe_path(path: &str) -> bool {
     !path.contains('\0')
         && !path.starts_with(META_FILE)
-        && path.split('/').next() != Some(CACHE_DIR)
+        && !matches!(path.split('/').next(), Some(CACHE_DIR | VERSIONS_DIR))
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 // ---------- metadata ----------
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct FileRecord {
     pub size: u64,
     /// "sha256:…" or "git:…" (see `Checksum`), as verified when the file was saved.
@@ -102,6 +105,12 @@ pub struct Meta {
     /// never looks like a healthy one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub incomplete: bool,
+    /// An unfinished update: some files are still from the previous commit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mixed: bool,
+    /// In an old version: when a newer one took its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<String>,
     /// Every selected file, once it's in place and verified.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, FileRecord>,
@@ -233,7 +242,7 @@ pub fn list_files(dir: &Path) -> Vec<FileEntry> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                if name != CACHE_DIR {
+                if name != CACHE_DIR && !(prefix.is_empty() && name == VERSIONS_DIR) {
                     walk(&entry.path(), &format!("{prefix}{name}/"), out);
                 }
             } else if name != META_FILE
@@ -263,6 +272,8 @@ fn summarize(dir: &Path) -> Map<String, Value> {
         _ => Map::new(),
     };
     entry.remove("files"); // checksums: too long for a listing
+    entry.remove("mixed"); // only matters to the next update
+    let (version_count, version_bytes) = versions::totals(dir);
     let repo_id = meta.as_ref().map_or_else(|| name.replace("__", "/"), |m| m.repo_id.clone());
     for (key, value) in [
         ("name", json!(name)),
@@ -272,6 +283,8 @@ fn summarize(dir: &Path) -> Map<String, Value> {
         ("size", json!(files.iter().map(|f| f.size).sum::<u64>())),
         ("partial_bytes", json!(partial_bytes(dir))),
         ("file_count", json!(files.len())),
+        ("version_count", json!(version_count)),
+        ("version_bytes", json!(version_bytes)),
         ("formats", json!(formats)),
         ("pickle", json!(files.iter().any(|f| f.pickle))),
     ] {
@@ -363,6 +376,17 @@ impl Shelf {
         summary
     }
 
+    /// The folder of a repo. Usually named after it, but a model that was renamed on Hugging Face
+    /// stays where it was.
+    pub fn folder_of(&self, repo_id: &str) -> String {
+        let usual = folder_for(repo_id);
+        if self.models_dir.join(&usual).exists() {
+            return usual;
+        }
+        let other = self.folders().into_iter().find(|dir| read_meta(dir).is_some_and(|m| m.repo_id == repo_id));
+        other.and_then(|dir| Some(dir.file_name()?.to_str()?.to_owned())).unwrap_or(usual)
+    }
+
     /// This folder changed.
     pub fn forget(&self, name: &str) {
         let mut summaries = self.summaries.lock().unwrap();
@@ -435,7 +459,8 @@ mod tests {
 
     #[test]
     fn repo_paths_that_could_escape_are_refused() {
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", ".hoard.json", ".cache/x", "a/"] {
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", ".hoard.json", ".cache/x", ".hoard-versions/a/b", "a/"]
+        {
             assert!(!is_safe_path(bad), "{bad:?}");
         }
         for good in ["config.json", "onnx/model.onnx", ".gitattributes", "a..b/c"] {

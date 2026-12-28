@@ -107,6 +107,14 @@ pub struct Search<'a> {
     pub limit: u32,
 }
 
+/// Does Hugging Face still have a model?
+pub enum Found {
+    /// Under this id, which differs from the one asked for if it was renamed.
+    Yes { id: String, sha: String },
+    /// Deleted, taken down, or private now. Hugging Face doesn't say which.
+    Gone,
+}
+
 // What Hugging Face sends for one model.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +131,8 @@ struct RawModel {
     card_data: Value,
     downloads: Option<u64>,
     likes: Option<u64>,
+    #[serde(default)]
+    disabled: bool,
     #[serde(default)]
     security_repo_status: Value,
     #[serde(default)]
@@ -276,6 +286,23 @@ impl Hub {
         })
     }
 
+    pub async fn look_up(&self, repo_id: &str, revision: &str) -> Result<Found> {
+        if !is_repo_id(repo_id) {
+            return Err(Error::bad_request("That isn't a valid repo id. It should look like org/name"));
+        }
+        let url = format!("{}/api/models/{repo_id}/revision/{}", self.endpoint, encode(revision));
+        let response = send(self.get(url).timeout(API_TIMEOUT)).await?;
+        if says_not_found(&response) {
+            return Ok(Found::Gone);
+        }
+        let model: RawModel = read_json(check(response)?).await?;
+        match model.sha {
+            _ if model.disabled => Ok(Found::Gone),
+            Some(sha) => Ok(Found::Yes { id: model.id, sha }),
+            None => Err(bad_gateway("Hugging Face didn't say which commit this is")),
+        }
+    }
+
     /// Start fetching one file at an exact commit, from byte `offset` on.
     pub async fn open_file(
         &self,
@@ -392,6 +419,16 @@ async fn read_json<T: serde::de::DeserializeOwned>(response: Response) -> Result
 
 fn check(response: Response) -> Result<Response> {
     if response.status().is_success() { Ok(response) } else { Err(response_error(&response)) }
+}
+
+/// Hugging Face itself says it has no such repo. A proxy or a hotel login page in between may answer
+/// 401 or 404 too, but without its headers.
+fn says_not_found(response: &Response) -> bool {
+    let headers = response.headers();
+    headers.get("x-error-code").is_some_and(|code| code == "RepoNotFound")
+        || !headers.contains_key("x-error-code")
+            && headers.contains_key("x-error-message")
+            && response_error(response).status == StatusCode::NOT_FOUND
 }
 
 /// Turn an error response into something a person can act on.

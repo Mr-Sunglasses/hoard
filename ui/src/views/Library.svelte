@@ -34,11 +34,12 @@
 
   async function checkAll() {
     checkingAll = true;
-    const { available, failed } = await library.checkAll();
+    const { available, gone, failed } = await library.checkAll();
     checkingAll = false;
+    if (gone) ui.toast(`${gone} model${gone > 1 ? "s are" : " is"} no longer on Hugging Face. Your copy is safe.`);
     if (available) ui.toast(`${available} update${available > 1 ? "s" : ""} available`);
     else if (failed) ui.toast(`Couldn't check ${failed} model${failed > 1 ? "s" : ""}`, true);
-    else ui.toast("Everything is up to date");
+    else if (!gone) ui.toast("Everything is up to date");
   }
 </script>
 

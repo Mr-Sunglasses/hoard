@@ -15,7 +15,9 @@ pub mod jobs;
 pub mod routes;
 pub mod selection;
 pub mod storage;
+pub mod upstream;
 pub mod verify;
+pub mod versions;
 
 pub struct App {
     pub config: Arc<config::Config>,
@@ -24,6 +26,7 @@ pub struct App {
     pub claims: claims::Claims,
     pub checks: Arc<verify::Checks>,
     pub jobs: Arc<jobs::Jobs>,
+    pub upstream: Arc<upstream::Upstream>,
     pub lockout: guard::Lockout,
 }
 
@@ -35,7 +38,17 @@ impl App {
         let shelf = Arc::new(storage::Shelf::new(&config));
         let claims = claims::Claims::default();
         let checks = Arc::new(verify::Checks::new(hub.clone(), closing.clone()));
+        let upstream = Arc::new(upstream::Upstream::new(config.clone(), hub.clone(), shelf.clone(), closing.clone()));
         let jobs = jobs::Jobs::new(config.clone(), hub.clone(), shelf.clone(), checks.clone(), claims.clone(), closing);
-        Arc::new(Self { config, hub, shelf, claims, checks, jobs: Arc::new(jobs), lockout: Default::default() })
+        Arc::new(Self {
+            config,
+            hub,
+            shelf,
+            claims,
+            checks,
+            jobs: Arc::new(jobs),
+            upstream,
+            lockout: Default::default(),
+        })
     }
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
 
-const HUB_PORT = 8391;
+export const HUB_PORT = 8391;
 const PORT = 8392;
 
 // Every run starts with an empty shelf. (The config is loaded again in each worker.)
@@ -33,6 +33,7 @@ export default defineConfig({
         CONFIG_DIR: join(dir, "config"),
         MIN_FREE_GB: "0",
         MAX_PARALLEL_DOWNLOADS: "1",
+        CHECK_EVERY_HOURS: "0",
       },
       url: `http://127.0.0.1:${PORT}/healthz`,
     },

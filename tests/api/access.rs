@@ -70,7 +70,11 @@ async fn browsing() {
     let repo = w.get(&format!("/api/repo?repo_id={REPO}")).await;
     assert_eq!(
         (&repo["in_library"], &repo["gated"], &repo["files"][0]),
-        (&json!(false), &json!(false), &json!({ "path": "config.json", "size": 8, "pickle": false }))
+        (
+            &json!(false),
+            &json!(false),
+            &json!({ "path": "config.json", "size": 8, "pickle": false, "always_saved": false })
+        )
     );
 
     assert_eq!(repo["security"], json!({ "scanned": true, "issues": [{ "path": "a.bin", "level": "unsafe" }] }));

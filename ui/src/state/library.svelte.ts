@@ -1,10 +1,10 @@
 // The models on the shelf, and what we know about each: updates and file checks.
 
 import { api, errorText } from "../lib/api.ts";
-import type { Disk, FileCheck, FileEntry, Model, Shelf, UpdateInfo } from "../lib/types.ts";
+import type { Disk, FileCheck, FileEntry, Model, Shelf, Upstream, Version } from "../lib/types.ts";
 import { downloads } from "./downloads.svelte.ts";
 
-export type Update = "checking" | "available" | "current" | { error: string };
+export type Update = "checking" | "gone" | "available" | "current" | { error: string };
 
 const CHECK_POLL_MS = 1000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -20,8 +20,9 @@ class Library {
   dir = $state("");
   /** Folders the server can't write to. */
   problems = $state.raw<string[]>([]);
+  /** Update checks made on this page, by folder name. What they found is in the model's `upstream`. */
+  private asked = $state<Record<string, "checking" | "done" | { error: string }>>({});
   /** By folder name. */
-  updates = $state<Record<string, Update>>({});
   checks = $state<Record<string, FileCheck>>({});
 
   private latestLoad = 0;
@@ -49,22 +50,34 @@ class Library {
   // ---------- updates ----------
 
   async checkForUpdate(name: string) {
-    this.updates[name] = "checking";
+    this.asked[name] = "checking";
     try {
-      const info = await api.get<UpdateInfo>(url(name, "/check"));
-      this.updates[name] = info.update_available ? "available" : "current";
+      const upstream = await api.get<Upstream>(url(name, "/check"));
+      this.models = this.models.map((m) => (m.name === name ? { ...m, upstream } : m));
+      this.asked[name] = "done";
     } catch (error) {
-      this.updates[name] = { error: errorText(error) };
+      this.asked[name] = { error: errorText(error) };
     }
   }
 
-  /** Returns how many models have an update, and how many couldn't be checked. */
+  /** What to show about updates. "Up to date" only after someone asked, or every row would say it. */
+  updateOf(model: Model): Update | undefined {
+    const asked = this.asked[model.name];
+    if (asked && asked !== "done") return asked;
+    if (model.upstream?.gone_since) return "gone";
+    if (model.incomplete) return undefined;
+    if (model.upstream?.update_available) return "available";
+    return asked && "current";
+  }
+
+  /** Returns how many models have an update, are gone from Hugging Face, or couldn't be checked. */
   async checkAll() {
     const names = this.models.filter((m) => m.managed && !m.incomplete).map((m) => m.name);
     for (const name of names) await this.checkForUpdate(name);
-    const results = names.map((name) => this.updates[name]);
+    const results = this.models.filter((m) => names.includes(m.name)).map((m) => this.updateOf(m));
     return {
       available: results.filter((r) => r === "available").length,
+      gone: results.filter((r) => r === "gone").length,
       failed: results.filter((r) => typeof r === "object").length,
     };
   }
@@ -96,6 +109,23 @@ class Library {
     this.filesWillChange(name);
   }
 
+  // ---------- old versions ----------
+
+  versions(name: string) {
+    return api.get<Version[]>(url(name, "/versions"));
+  }
+
+  async restoreVersion(name: string, sha: string) {
+    await api.post(url(name, `/versions/${sha}/restore`));
+    this.forget(name);
+    await this.load();
+  }
+
+  async deleteVersion(name: string, sha: string) {
+    await api.delete(url(name, `/versions/${sha}`));
+    await this.load();
+  }
+
   // ---------- changes ----------
 
   async delete(name: string) {
@@ -106,7 +136,7 @@ class Library {
 
   /** What we found out about a model no longer holds. */
   forget(name: string) {
-    delete this.updates[name];
+    delete this.asked[name];
     delete this.checks[name];
   }
 

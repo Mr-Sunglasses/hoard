@@ -15,6 +15,9 @@ The first release with published images.
 
 ### Added
 
+- Updating a model keeps the version you had. Go back to it from the library, also offline, or delete it. Unchanged files are stored once. `KEEP_VERSIONS` limits how many are kept.
+- The model card and license are saved with every model, whichever files you pick.
+- Models that disappear from Hugging Face are tagged, with a warning before you delete one. Hoard checks once a day (`CHECK_EVERY_HOURS`), which also finds updates.
 - Docker images for amd64 and arm64 at `ghcr.io/mr-sunglasses/hoard`, with signed build provenance and an SBOM.
 - `TRUSTED_PROXIES` setting: behind a reverse proxy, a visitor who gets the password wrong ten times no longer locks everyone else out.
 - **Check files** compares every file with Hugging Face's checksums for the downloaded commit, also offline; **Repair** downloads damaged or missing files again.
@@ -34,6 +37,7 @@ The first release with published images.
 - Opening the library wrote a test file on every load, waking sleeping disks.
 - On `docker stop`, a running download could be saved as failed instead of unfinished. Hoard now stops downloads cleanly and continues them on the next start.
 - Being offline gives a clear message quickly, and an outage at Hugging Face no longer looks like a rejected token.
+- Updating a model that was renamed on Hugging Face downloaded it all again into a second folder.
 - Files with `[` or `]` in their name were skipped without a word.
 - Models that are symlinks could be listed but not opened. Deleting one removes only the link.
 

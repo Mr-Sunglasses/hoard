@@ -202,3 +202,8 @@ main { max-width: 1120px; margin: 0 auto; padding: 18px 16px 90px; }
 .files .verify .hint { padding: 0; }
 .files .verify .notice { flex: 1 1 100%; margin: 0; }
 .files .verify .progress { flex: 1 1 100%; }
+
+/* old versions */
+.files .version { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
+.files .version .about { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+.files .version .hint { padding: 0; word-break: normal; }

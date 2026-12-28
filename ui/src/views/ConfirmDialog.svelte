@@ -8,5 +8,5 @@
 <p><b>{question.subject}</b> {question.message}</p>
 <div class="actions">
   <button class="btn" data-focus onclick={() => question.answer(false)}>Never mind</button>
-  <button class="btn danger-solid" onclick={() => question.answer(true)}>{question.confirmLabel}</button>
+  <button class={["btn", question.safe ? "primary" : "danger-solid"]} onclick={() => question.answer(true)}>{question.confirmLabel}</button>
 </div>

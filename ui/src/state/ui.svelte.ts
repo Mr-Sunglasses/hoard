@@ -11,6 +11,8 @@ export interface Question {
   subject: string;
   message: string;
   confirmLabel: string;
+  /** Nothing is lost by saying yes. */
+  safe?: boolean;
   answer: (yes: boolean) => void;
 }
 

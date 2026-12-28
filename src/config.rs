@@ -23,6 +23,10 @@ pub struct Config {
     pub max_parallel_downloads: usize,
     /// Space always kept free on the models disk. Downloads that would eat into it are refused.
     pub min_free_bytes: u64,
+    /// Old versions to keep per model when updating. None keeps them all.
+    pub keep_versions: Option<usize>,
+    /// How often to ask Hugging Face about the models on the shelf. Zero means never.
+    pub check_every: Duration,
     /// The unit all retry delays are based on (one second, except in tests).
     pub retry_delay: Duration,
 }
@@ -44,6 +48,12 @@ fn number(name: &str, default: u64) -> u64 {
             default
         })
     })
+}
+
+/// "all" or a number. A typo must not delete anything, so it means "all" too.
+fn keep_versions(value: Option<&str>) -> Option<usize> {
+    let value = value.filter(|v| !v.eq_ignore_ascii_case("all"))?;
+    value.parse().inspect_err(|_| tracing::error!("KEEP_VERSIONS should be \"all\" or a number, not {value:?}")).ok()
 }
 
 /// "10.0.0.5" or "172.16.0.0/12"
@@ -72,6 +82,8 @@ impl Config {
             trusted_proxies: list("TRUSTED_PROXIES").iter().filter_map(|p| network(p)).collect(),
             max_parallel_downloads: number("MAX_PARALLEL_DOWNLOADS", 2).max(1) as usize,
             min_free_bytes: number("MIN_FREE_GB", 2) << 30,
+            keep_versions: keep_versions(var("KEEP_VERSIONS").as_deref()),
+            check_every: Duration::from_secs(number("CHECK_EVERY_HOURS", 24).saturating_mul(3600)),
             retry_delay: Duration::from_secs(1),
         }
     }
@@ -80,6 +92,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_to_keep() {
+        assert_eq!(
+            [None, Some("ALL"), Some("x"), Some("0"), Some("3")].map(keep_versions),
+            [None, None, None, Some(0), Some(3)]
+        );
+    }
 
     #[test]
     fn networks() {

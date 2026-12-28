@@ -12,6 +12,7 @@
   import { library } from "../state/library.svelte.ts";
   import { ui } from "../state/ui.svelte.ts";
   import FileCheckBox from "./FileCheckBox.svelte";
+  import Versions from "./Versions.svelte";
 
   let { model }: { model: Model } = $props();
 
@@ -20,7 +21,7 @@
   let files = $state.raw<FileEntry[] | null>(null);
   let filesError = $state("");
 
-  const update = $derived(library.updates[model.name]);
+  const update = $derived(library.updateOf(model));
   const unfinished = $derived(model.incomplete && !model.downloading);
 
   // Read the list when the row opens, and again whenever the library was reloaded.
@@ -49,12 +50,16 @@
     busy = false;
   }
 
+  const oldVersions = (count: number) => `${count} old version${count > 1 ? "s" : ""}`;
+
   async function remove() {
-    const { name, repo_id } = model;
+    const { name, repo_id, version_count: versions } = model;
+    const what = format.bytes(model.size + model.version_bytes) + (versions ? `, with ${oldVersions(versions)}` : "");
+    const gone = model.upstream?.gone_since ? " It's no longer on Hugging Face, so you may not get it back." : "";
     const confirmed = await ui.ask({
       title: "Throw this one out?",
       subject: repo_id,
-      message: `(${format.bytes(model.size)}) will be deleted from the disk for good.`,
+      message: `(${what}) will be deleted from the disk for good.${gone}`,
       confirmLabel: "Delete it",
     });
     if (!confirmed) return;
@@ -79,6 +84,11 @@
         {@render tags()}
         {#if model.pipeline_tag}<span>{format.taskName(model.pipeline_tag)}</span>{/if}
         <span>{model.file_count} files</span>
+        {#if model.version_count}
+          <span title="The space they take on top of the current version">
+            {oldVersions(model.version_count)} (+{format.bytes(model.version_bytes)})
+          </span>
+        {/if}
         {#if model.license}<span class="wide-only">{model.license}</span>{/if}
         {#if model.downloaded_at}
           <span class="wide-only" title={model.downloaded_at}>saved {format.ago(model.downloaded_at)}</span>
@@ -105,9 +115,16 @@
     {/if}
   {/if}
   {#if update === "checking"}<span class="tag">checking…</span>
+  {:else if update === "gone"}
+    <span class="tag danger" title="Deleted, taken down or made private. Your copy still works. Noticed {format.ago(model.upstream?.gone_since)}.">
+      gone from Hugging Face
+    </span>
   {:else if update === "available"}<span class="tag warn">update available!</span>
   {:else if update === "current"}<span class="tag ok"><Icon name="check" />up to date</span>
   {:else if update}<span class="tag danger" title={update.error}>check failed</span>{/if}
+  {#if model.upstream?.moved_to}
+    <span class="tag" title="On Hugging Face it's now called {model.upstream.moved_to}">renamed</span>
+  {/if}
   {#if !model.managed}
     <span class="tag" title="This folder was added by hand, not downloaded through Hoard">added by hand</span>
   {/if}
@@ -152,6 +169,7 @@
         <div class="hint">empty folder</div>
       {/each}
       {#if model.managed && !model.incomplete && !model.downloading}<FileCheckBox {model} />{/if}
+      {#if model.version_count}<Versions {model} />{/if}
     {/if}
   </div>
 {/snippet}
