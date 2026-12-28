@@ -23,6 +23,7 @@ src/
 ├── verify.rs      checking saved files against their checksums
 ├── versions.rs    old versions: keep, restore, delete
 ├── upstream.rs    the daily question to Hugging Face: updates, renames, removed models
+├── mirror.rs      Hoard as a Hugging Face for other programs
 ├── claims.rs      one download, check or delete per model at a time
 ├── checksum.rs    SHA-256 and git blob ids
 ├── selection.rs   which files a selection covers
@@ -128,6 +129,16 @@ When an update starts, `versions.rs` first keeps the current version as `.hoard-
 - **Going back** swaps the two, the same way and without internet. An update looks in the old versions before downloading: a file with the right checksum is taken from there.
 - **Repair** puts the good file into every version that shared the damaged one.
 - If the disk can't make hard links, the update fails before changing anything and says so. `KEEP_VERSIONS=0` turns all this off.
+
+## Loading models from Hoard
+
+`mirror.rs` answers the requests Hugging Face clients make, so they work with `HF_ENDPOINT` pointed at Hoard. It gets every request no other route takes.
+
+- **Only finished models.** The commit, sizes and checksums come from `.hoard.json`. While a model is being updated, its old version is offered, so nobody gets a mix of two. A file whose size doesn't match its record is left out.
+- **Only listed files.** A path must match an entry in the model's file list, so it can't lead anywhere else. Hoard's own files and strays aren't in the list.
+- **Not a web page.** Files are sent as `application/octet-stream` attachments with `nosniff`, so a file from a stranger's repo can't run as a page or script on Hoard's address.
+- **Missing checksums.** Folders added by hand get a made-up commit and file ids, based on names, sizes and modification times. They change when the files do.
+- **Password.** Clients send it as HTTP Basic auth, from the address. A Hugging Face token (`Bearer`) is never accepted, and isn't counted as a wrong guess either.
 
 ## Watching Hugging Face
 

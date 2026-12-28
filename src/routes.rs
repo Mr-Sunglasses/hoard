@@ -1,12 +1,12 @@
 //! The HTTP API (see docs/API.md) and the web UI. Routes stay thin: they check input and
-//! call `hub`, `storage`, `jobs` or `verify`.
+//! call `hub`, `storage`, `jobs`, `verify` or `versions`.
 
 use std::{fs, sync::Arc};
 
 use axum::{
     Json, Router,
     extract::{
-        Path, Query, Request, State,
+        Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header},
@@ -26,7 +26,7 @@ use crate::{
     guard,
     hub::{self, Search, SearchResult, TokenOwner},
     jobs::{self, JobView},
-    selection,
+    mirror, selection,
     storage::{self, FileEntry, Meta},
     verify::{self, CheckView},
     versions::{self, VersionView},
@@ -59,7 +59,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/library/{name}/versions/{sha}", delete(delete_version))
         .route("/api/library/{name}/versions/{sha}/restore", post(restore_version))
         .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
-        .fallback(|_: Request| async { Error::not_found("Not found") })
+        // Everything else may be another program asking for a model.
+        .fallback(mirror::answer)
         .with_state(app)
         .layer(middleware::from_fn_with_state(guarded, guard::guard))
 }
