@@ -6,6 +6,16 @@ pub fn selected(path: &str, include: Option<&[String]>) -> bool {
     include.is_none_or(|patterns| patterns.iter().any(|p| p == path || glob(p, path)))
 }
 
+/// The model card and license. They're always saved: without them you can't tell later what a model
+/// is and what you may do with it.
+pub fn always_saved(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    let (stem, extension) = name.split_once('.').unwrap_or((&name, ""));
+    !path.contains('/')
+        && ["readme", "license", "licence", "copying", "notice", "use_policy"].iter().any(|word| stem.starts_with(word))
+        && matches!(extension, "" | "md" | "txt" | "rst" | "html" | "pdf")
+}
+
 /// Downloading more files into a model keeps the old ones tracked, so updates refresh them all.
 pub fn merge(old: Option<&[String]>, new: Option<&[String]>) -> Option<Vec<String>> {
     let mut merged = [old?, new?].concat();
@@ -85,6 +95,16 @@ mod tests {
 
     fn list(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cards_and_licenses_are_always_saved() {
+        for path in ["README.md", "LICENSE", "license.txt", "LICENSE-MODEL.md", "Notice", "USE_POLICY.md"] {
+            assert!(always_saved(path), "{path}");
+        }
+        for path in ["config.json", "docs/README.md", "license_plates.safetensors", "readme.png"] {
+            assert!(!always_saved(path), "{path}");
+        }
     }
 
     #[test]

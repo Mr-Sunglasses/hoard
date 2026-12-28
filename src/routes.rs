@@ -26,8 +26,10 @@ use crate::{
     guard,
     hub::{self, Search, SearchResult, TokenOwner},
     jobs::{self, JobView},
+    selection,
     storage::{self, FileEntry, Meta},
     verify::{self, CheckView},
+    versions::{self, VersionView},
 };
 
 type S = State<Arc<App>>;
@@ -53,6 +55,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/library/{name}/update", post(update_model))
         .route("/api/library/{name}/verify", get(check_status).post(check_files))
         .route("/api/library/{name}/repair", post(repair))
+        .route("/api/library/{name}/versions", get(list_versions))
+        .route("/api/library/{name}/versions/{sha}", delete(delete_version))
+        .route("/api/library/{name}/versions/{sha}/restore", post(restore_version))
         .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
         .fallback(|_: Request| async { Error::not_found("Not found") })
         .with_state(app)
@@ -127,12 +132,19 @@ fn or_main(revision: &str) -> &str {
 async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) -> Result<Json<Value>> {
     let Query(params) = params?;
     let info = app.hub.model_info(params.repo_id.trim(), or_main(&params.revision)).await?;
-    let dir = app.config.models_dir.join(storage::folder_for(&info.id));
-    let in_library = blocking(move || Ok(storage::read_meta(&dir).is_some_and(|m| !m.incomplete))).await?;
+    let (shelf, id) = (app.shelf.clone(), info.id.clone());
+    let in_library = blocking(move || {
+        let dir = shelf.models_dir.join(shelf.folder_of(&id));
+        Ok(storage::read_meta(&dir).is_some_and(|m| m.repo_id == id && !m.incomplete))
+    })
+    .await?;
     let files: Vec<_> = info
         .files
         .iter()
-        .map(|f| json!({ "path": f.path, "size": f.size, "pickle": storage::is_pickle(&f.path) }))
+        .map(|f| {
+            json!({ "path": f.path, "size": f.size, "pickle": storage::is_pickle(&f.path),
+                    "always_saved": selection::always_saved(&f.path) })
+        })
         .collect();
     Ok(Json(json!({
         "id": info.id,
@@ -164,12 +176,15 @@ async fn start_download(State(app): S, body: Result<Json<DownloadRequest>, JsonR
     let revision = or_main(request.revision.as_deref().unwrap_or("")).to_owned();
     let request = jobs::Request {
         repo_id: request.repo_id.trim(),
+        folder: None,
         revision: &revision,
         include: request.include,
         pin: None,
         again: Vec::new(),
     };
-    Ok(Json(app.jobs.start(request).await?))
+    let job = app.jobs.start(request).await?;
+    app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    Ok(Json(job))
 }
 
 async fn list_downloads(State(app): S) -> Json<Vec<JobView>> {
@@ -209,6 +224,14 @@ async fn library(State(app): S, params: Result<Query<LibraryParams>, QueryReject
                 let name = dir.file_name().unwrap_or_default().to_string_lossy();
                 let mut model = app.shelf.summary(dir);
                 model.insert("downloading".into(), app.claims.holds(&name, Use::Download).into());
+                let text = |key: &str| model.get(key).and_then(Value::as_str);
+                let upstream = app.upstream.view(
+                    &name,
+                    text("repo_id").unwrap_or(""),
+                    text("revision").unwrap_or(""),
+                    text("sha"),
+                );
+                model.insert("upstream".into(), upstream.into());
                 model
             })
             .collect();
@@ -241,26 +264,24 @@ async fn managed_meta(app: &Arc<App>, name: String) -> Result<Meta> {
 }
 
 async fn check_update(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
-    let meta = managed_meta(&app, name).await?;
-    let latest = app.hub.model_info(&meta.repo_id, or_main(&meta.revision)).await?.sha;
-    Ok(Json(json!({
-        "update_available": meta.sha.as_ref() != Some(&latest),
-        "latest_sha": latest,
-        "local_sha": meta.sha,
-    })))
+    let meta = managed_meta(&app, name.clone()).await?;
+    Ok(Json(app.upstream.check(&name, &meta).await?))
 }
 
 /// Fetch the newest revision, or the missing files of an unfinished model.
 async fn update_model(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
-    let meta = managed_meta(&app, name).await?;
+    let meta = managed_meta(&app, name.clone()).await?;
     let request = jobs::Request {
         repo_id: &meta.repo_id,
+        folder: Some(&name),
         revision: or_main(&meta.revision),
         include: meta.include,
         pin: None,
         again: Vec::new(),
     };
-    Ok(Json(app.jobs.start(request).await?))
+    let job = app.jobs.start(request).await?;
+    app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    Ok(Json(job))
 }
 
 async fn check_files(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
@@ -285,6 +306,7 @@ async fn repair(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>
     let check = check.ok_or_else(|| Error::bad_request("Check the files first; there's nothing to repair"))?;
     let request = jobs::Request {
         repo_id: &meta.repo_id,
+        folder: Some(&name),
         revision: or_main(&meta.revision),
         include: meta.include,
         pin: meta.sha.as_deref(),
@@ -302,8 +324,43 @@ async fn delete_model(State(app): S, Path(name): Path<String>) -> Result<Json<Va
         let result = if dir.is_symlink() { fs::remove_file(&dir) } else { fs::remove_dir_all(&dir) };
         app.shelf.forget(&name);
         app.checks.forget(&name);
+        app.upstream.forget(&name);
         result.map_err(|e| Error::io("delete", &dir, e))?;
         Ok(ok())
+    })
+    .await
+}
+
+async fn list_versions(State(app): S, Path(name): Path<String>) -> Result<Json<Vec<VersionView>>> {
+    blocking(move || {
+        let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+        Ok(Json(versions::views(&dir)))
+    })
+    .await
+}
+
+/// Make an old version the current one. Works offline.
+async fn restore_version(State(app): S, Path((name, sha)): Path<(String, String)>) -> Result<Json<Value>> {
+    change_versions(app, name, move |dir| versions::restore(dir, &sha)).await
+}
+
+async fn delete_version(State(app): S, Path((name, sha)): Path<(String, String)>) -> Result<Json<Value>> {
+    change_versions(app, name, move |dir| versions::delete(dir, &sha)).await
+}
+
+async fn change_versions(
+    app: Arc<App>,
+    name: String,
+    change: impl FnOnce(&std::path::Path) -> Result<()> + Send + 'static,
+) -> Result<Json<Value>> {
+    let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+    let claim = app.claims.claim(&name, Use::Versions)?;
+    blocking(move || {
+        let _claim = claim;
+        let result = change(&dir);
+        app.shelf.forget(&name);
+        app.checks.forget(&name);
+        result.map(|()| ok())
     })
     .await
 }

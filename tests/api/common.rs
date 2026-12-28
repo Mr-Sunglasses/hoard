@@ -45,6 +45,10 @@ pub enum Mood {
 pub struct Fake {
     pub mood: Mood,
     pub sha: String,
+    /// The model was deleted or made private.
+    pub gone: bool,
+    /// The model was renamed to this.
+    pub new_id: Option<String>,
     pub files: Vec<(String, Vec<u8>)>,
     /// (path, offset) of every file request.
     pub requests: Vec<(String, u64)>,
@@ -59,8 +63,9 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
     if fake.mood == Mood::Down {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if org != "org" {
-        return StatusCode::UNAUTHORIZED.into_response(); // like the real one
+    if org != "org" || fake.gone {
+        // Like the real one.
+        return (StatusCode::UNAUTHORIZED, [("x-error-message", "Invalid username or password.")]).into_response();
     }
     let files: Vec<_> = fake
         .files
@@ -74,7 +79,7 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
             file
         })
         .collect();
-    let info = json!({ "id": format!("{org}/{name}"), "sha": fake.sha, "gated": fake.mood == Mood::Gated, "siblings": files,
+    let info = json!({ "id": fake.new_id.clone().unwrap_or(format!("{org}/{name}")), "sha": fake.sha, "gated": fake.mood == Mood::Gated, "siblings": files,
         "cardData": { "license": ["mit", "other"] }, "pipeline_tag": "text-generation", "likes": 5,
         "securityRepoStatus": { "scansDone": true, "filesWithIssues": [{ "path": "a.bin", "level": "unsafe" }] } });
     Json(info).into_response()
@@ -184,7 +189,7 @@ pub struct World {
     pub client: reqwest::Client,
     pub tmp: TempDir,
     config: Config,
-    app: Arc<App>,
+    pub app: Arc<App>,
 }
 
 /// Deterministic data that differs per seed.
@@ -201,6 +206,8 @@ impl World {
         let fake: Shared = Arc::new(Mutex::new(Fake {
             mood: Mood::Normal,
             sha: "c0ffee".into(),
+            gone: false,
+            new_id: None,
             files: vec![
                 ("config.json".into(), b"{\"a\": 1}".to_vec()),
                 ("model.safetensors".into(), data(1, 300_000)),
@@ -229,6 +236,8 @@ impl World {
             trusted_proxies: vec![],
             max_parallel_downloads: 2,
             min_free_bytes: 0,
+            keep_versions: None,
+            check_every: Duration::ZERO,
             retry_delay: Duration::from_millis(5),
         };
         adjust(&mut config);
@@ -252,6 +261,19 @@ impl World {
 
     pub fn mood(&self, mood: Mood) {
         self.fake.lock().unwrap().mood = mood;
+    }
+
+    /// The repo's next commit.
+    pub fn publish(&self, sha: &str, change: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) {
+        let mut fake = self.fake.lock().unwrap();
+        fake.sha = sha.into();
+        change(&mut fake.files);
+    }
+
+    pub async fn update(&self) -> Value {
+        let (status, job) = self.call("POST", &format!("/api/library/{FOLDER}/update"), None).await;
+        assert_eq!(status, 200, "{job}");
+        self.finished().await
     }
 
     pub fn requests(&self) -> Vec<(String, u64)> {

@@ -16,6 +16,31 @@ export interface Model {
   license?: string | null;
   pipeline_tag?: string | null;
   downloaded_at?: string | null;
+  /** Old versions, and the space they take on top of `size`. */
+  version_count: number;
+  version_bytes: number;
+  /** What Hugging Face said last; null before the first check. */
+  upstream: Upstream | null;
+}
+
+export interface Upstream {
+  update_available: boolean;
+  /** When Hugging Face first said it doesn't have the model. */
+  gone_since: string | null;
+  /** The new repo id of a renamed model. */
+  moved_to: string | null;
+}
+
+/** An old version, kept when an update replaced it. */
+export interface Version {
+  sha: string;
+  downloaded_at: string | null;
+  incomplete: boolean;
+  path: string;
+  file_count: number;
+  size: number;
+  /** What deleting it frees; the rest is shared with other versions. */
+  own_bytes: number;
 }
 
 export interface Disk {
@@ -37,10 +62,8 @@ export interface FileEntry {
   path: string;
   size: number;
   pickle: boolean;
-}
-
-export interface UpdateInfo {
-  update_available: boolean;
+  /** Model card or license: saved whatever is selected. Only in a repo's list. */
+  always_saved?: boolean;
 }
 
 export interface FileCheck {

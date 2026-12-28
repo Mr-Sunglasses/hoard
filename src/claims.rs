@@ -12,6 +12,8 @@ pub enum Use {
     Download,
     Check,
     Delete,
+    /// Restoring or deleting an old version.
+    Versions,
 }
 
 #[derive(Clone, Default)]
@@ -40,7 +42,8 @@ impl Claims {
             (Some(Use::Delete), _) => "This model is being deleted",
             (Some(Use::Download), Use::Download) => "This model is already downloading",
             (Some(Use::Download), Use::Check) => "Finish the download before checking the files",
-            (Some(Use::Download), Use::Delete) => "Stop the download first",
+            (Some(Use::Download), Use::Delete | Use::Versions) => "Stop the download first",
+            (Some(Use::Versions), _) => "An old version of this model is being restored or deleted",
             (Some(Use::Check), Use::Check) => "Already checking this model",
             (Some(Use::Check), _) => "Wait until the file check of this model has finished",
         };
@@ -59,9 +62,9 @@ mod tests {
     #[test]
     fn one_use_at_a_time() {
         let claims = Claims::default();
-        for held in [Use::Download, Use::Check, Use::Delete] {
+        for held in [Use::Download, Use::Check, Use::Delete, Use::Versions] {
             let claim = claims.claim("a", held).ok().unwrap();
-            for wanted in [Use::Download, Use::Check, Use::Delete] {
+            for wanted in [Use::Download, Use::Check, Use::Delete, Use::Versions] {
                 assert!(claims.claim("a", wanted).is_err(), "{wanted:?} during {held:?}");
             }
             assert!(claims.claim("b", Use::Download).is_ok(), "other models aren't affected");

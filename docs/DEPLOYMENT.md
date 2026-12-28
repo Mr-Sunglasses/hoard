@@ -195,8 +195,8 @@ To roll back, pin the previous version (`image: ghcr.io/mr-sunglasses/hoard:1.0.
 
 ## Backups
 
-- **Models** are plain files in plain folders, so any backup tool works: `rsync`, restic, borg, or your NAS's snapshots. Each folder's `.hoard.json` records the repo and exact commit, so a restored model can still be updated and checked. The `.cache/` folders only hold unfinished files and can be left out.
-- **`config/`** holds the UI-saved token and the download list. Both are easy to recreate, so backing it up is optional. If you do, keep the backup private.
+- **Models** are plain files in plain folders, so any backup tool works: `rsync`, restic, borg, or your NAS's snapshots. Each folder's `.hoard.json` records the repo and exact commit, so a restored model can still be updated and checked. The `.cache/` folders only hold unfinished files and can be left out. Old versions in `.hoard-versions/` share unchanged files with the current one through hard links; use a tool that understands them (`rsync -H`, restic, borg), or the backup holds those files several times.
+- **`config/`** holds the UI-saved token, the download list and what Hugging Face last said about each model. All are easy to recreate, so backing it up is optional. If you do, keep the backup private.
 
 To check a restored model, open it in the library and click **Check files**: every file is compared with the checksums Hugging Face published for that commit. That works without internet, since they're saved in `.hoard.json`.
 
@@ -235,5 +235,7 @@ All the settings below work as environment variables.
 | `BIND_ADDRESS` / `PORT` | `0.0.0.0` / `8080` | Where the published port listens (Compose only). |
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused, and a running one stops if free space drops below half of it. |
+| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. A lower number takes effect at a model's next update. Needs a disk with hard links. |
+| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
 | `MODELS_DIR` / `CONFIG_DIR` | `/models` / `/config` | Where models and settings live. Change the volumes instead when using Docker. |
 | `LISTEN` | `0.0.0.0:8080` | The address and port the program itself listens on. With Docker, use `BIND_ADDRESS` and `PORT` instead. |

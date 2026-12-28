@@ -5,7 +5,7 @@
 
   const models = $derived(library.models);
   const disk = $derived(library.disk);
-  const modelBytes = $derived(models.reduce((sum, m) => sum + m.size, 0));
+  const modelBytes = $derived(models.reduce((sum, m) => sum + m.size + m.version_bytes, 0));
   const otherBytes = $derived(disk ? Math.max(0, disk.used - modelBytes) : 0);
   const biggest = $derived(models.length ? models.reduce((a, b) => (b.size > a.size ? b : a)) : null);
 

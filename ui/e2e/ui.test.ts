@@ -1,6 +1,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
+import { HUB_PORT } from "../playwright.config.ts";
 
 /** Every test also checks that the browser had nothing to complain about, such as a blocked inline style. */
 const test = base.extend<{ allowedErrors: RegExp | null }>({
@@ -59,9 +60,10 @@ test("pick files", async ({ page }) => {
   expect(await ticked()).toEqual(["chat-Q8_0.gguf", "README.md"]);
   await panel(page).getByLabel("Pattern").fill("*q2*");
   expect(await ticked()).toEqual(["chat-Q2_K.gguf", "README.md"]);
-  await panel(page).getByText("README.md").click();
-  expect(await ticked()).toEqual(["chat-Q2_K.gguf"]);
   await panel(page).getByText("chat-Q2_K.gguf").click();
+  // The model card always comes along, but isn't worth a download by itself.
+  await expect(panel(page).getByRole("checkbox", { name: "README.md always saved" })).toBeDisabled();
+  expect(await ticked()).toEqual(["README.md"]);
   await expect(panel(page).getByRole("button", { name: "Add to hoard" })).toBeDisabled();
 });
 
@@ -109,6 +111,57 @@ test("download, check, repair and delete a model", async ({ page }) => {
   await model.getByTitle("Delete").click();
   await question.getByRole("button", { name: "Delete it" }).click();
   await expect(model).toHaveCount(0);
+});
+
+test("an update keeps the old version, and a removed model is flagged", async ({ page, request }) => {
+  const hub = (action: string) => request.get(`http://127.0.0.1:${HUB_PORT}/_test/${action}`);
+  await download(page, "diary");
+  await expect(row(page, "diary")).toContainText("saved");
+  await tab(page, "Library");
+  const diary = row(page, "diary");
+  await expect(diary.getByText("old version")).toHaveCount(0);
+
+  await hub("publish");
+  await diary.getByTitle("Check for update").click();
+  await expect(diary).toContainText("update available!");
+  await page.reload(); // still known
+  await expect(diary).toContainText("update available!");
+  await diary.getByRole("button", { name: "Update" }).click();
+  await expect(diary).toContainText("1 old version (+2.0 MB)");
+  await expect(diary.getByText("update available!")).toHaveCount(0);
+
+  await diary.getByRole("button", { name: "acme / diary" }).click();
+  await expect(diary.getByText("old.json")).toHaveCount(0);
+  await expect(diary.locator(".version")).toContainText("1111111");
+  await expect(diary.locator(".version")).toContainText("deleting it frees 2.0 MB");
+  await diary.getByRole("button", { name: "Go back to this" }).click();
+  const question = page.getByRole("alertdialog");
+  await expect(question).toContainText("The one you have now is kept");
+  await question.getByRole("button", { name: "Bring it back" }).click();
+  await expect(diary.getByText("old.json")).toBeVisible();
+  await expect(diary.locator(".version")).toContainText("2222222");
+  await expect(diary).toContainText("update available!");
+
+  await hub("remove");
+  await page.getByTitle("Check for updates").click();
+  await expect(page.locator(".toast", { hasText: "1 model is no longer on Hugging Face" })).toBeVisible();
+  await expect(diary).toContainText("gone from Hugging Face");
+  await expect(diary.getByRole("button", { name: "Update", exact: true })).toHaveCount(0);
+  await diary.getByTitle("Delete", { exact: true }).click();
+  await expect(question).toContainText("with 1 old version) will be deleted");
+  await expect(question).toContainText("you may not get it back");
+  await page.keyboard.press("Escape");
+
+  await hub("bring-back");
+  await diary.getByTitle("Check for update").click();
+  await expect(diary.getByText("gone from Hugging Face")).toHaveCount(0);
+
+  await diary.getByTitle("Delete this version").click();
+  await question.getByRole("button", { name: "Delete it" }).click();
+  await expect(diary.locator(".version")).toHaveCount(0);
+  await diary.getByTitle("Delete", { exact: true }).click();
+  await question.getByRole("button", { name: "Delete it" }).click();
+  await expect(diary).toHaveCount(0);
 });
 
 test("downloads queue up, stop and resume", async ({ page }) => {

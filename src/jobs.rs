@@ -15,6 +15,7 @@
 //! While a download is unfinished, the model's `.hoard.json` says `"incomplete": true`.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -43,6 +44,7 @@ use crate::{
     selection,
     storage::{self, FileRecord, Meta, Shelf, human},
     verify::Checks,
+    versions,
 };
 
 /// Files downloaded at the same time, per job.
@@ -107,10 +109,10 @@ pub struct Job {
 #[derive(Serialize, Deserialize)]
 pub struct JobView {
     id: String,
-    repo_id: String,
-    name: String,
-    revision: String,
-    sha: String,
+    pub repo_id: String,
+    pub name: String,
+    pub revision: String,
+    pub sha: String,
     include: Option<Vec<String>>,
     file_count: usize,
     total_bytes: u64,
@@ -201,6 +203,8 @@ fn now() -> String {
 /// What to download.
 pub struct Request<'a> {
     pub repo_id: &'a str,
+    /// The model's folder, if it's already on the shelf. Its repo may have been renamed since.
+    pub folder: Option<&'a str>,
     /// The branch to follow.
     pub revision: &'a str,
     pub include: Option<Vec<String>>,
@@ -280,14 +284,21 @@ impl Jobs {
             return Err(Error::bad_request("No files selected"));
         }
         let info = self.hub.model_info(request.repo_id, request.pin.unwrap_or(request.revision)).await?;
-        let name = storage::folder_for(&info.id);
+        let name = match request.folder {
+            Some(folder) => folder.to_owned(),
+            None => {
+                let (shelf, id) = (self.shelf.clone(), info.id.clone());
+                blocking(move || Ok(shelf.folder_of(&id))).await?
+            }
+        };
         let claim = self.claims.claim(&name, Use::Download)?;
 
         let dir = self.config.models_dir.join(&name);
         let (revision, include, again) = (request.revision.to_owned(), request.include, request.again);
-        let shelf = self.shelf.clone();
+        let (shelf, renamed) = (self.shelf.clone(), request.folder.is_some());
         let (job, free) =
-            blocking(move || Ok((plan(&dir, name, info, revision, include, again)?, shelf.disk()?.free))).await?;
+            blocking(move || Ok((plan(&dir, name, info, revision, include, again, renamed)?, shelf.disk()?.free)))
+                .await?;
 
         let job = Arc::new(job);
         {
@@ -573,6 +584,7 @@ fn plan(
     revision: String,
     include: Option<Vec<String>>,
     again: Vec<String>,
+    may_be_renamed: bool,
 ) -> Result<Job> {
     if !info.files.iter().any(|f| selection::selected(&f.path, include.as_deref())) {
         return Err(Error::bad_request("No files in this repo match the selection"));
@@ -580,14 +592,18 @@ fn plan(
     let previous = storage::read_meta(dir);
     let include = match &previous {
         // "a__b/c" and "a/b__c" would share a folder.
-        Some(meta) if meta.repo_id != info.id => {
+        Some(meta) if meta.repo_id != info.id && !may_be_renamed => {
             return Err(Error::conflict(format!("The folder {name} already holds {}", meta.repo_id)));
         }
         Some(meta) => selection::merge(meta.include.as_deref(), include.as_deref()),
         None => include,
     };
     let gated = info.is_gated();
-    let files: Vec<_> = info.files.into_iter().filter(|f| selection::selected(&f.path, include.as_deref())).collect();
+    let files: Vec<_> = info
+        .files
+        .into_iter()
+        .filter(|f| selection::selected(&f.path, include.as_deref()) || selection::always_saved(&f.path))
+        .collect();
     let done = present(dir, &info.sha, &files, &again);
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let have: u64 = done.iter().map(|d| d.load(Relaxed)).sum();
@@ -604,6 +620,8 @@ fn plan(
         gated,
         downloaded_at: old.downloaded_at,
         incomplete: true,
+        mixed: false,
+        kept_at: None,
         files: old.files,
         extra: old.extra,
     };
@@ -630,9 +648,24 @@ fn plan(
     })
 }
 
+fn records(files: &[RepoFile]) -> BTreeMap<String, FileRecord> {
+    files.iter().map(|f| (f.path.clone(), FileRecord::from(f))).collect()
+}
+
 /// Bytes already on disk, per file.
 fn present(dir: &Path, sha: &str, files: &[RepoFile], again: &[String]) -> Vec<Arc<AtomicU64>> {
-    let bytes = |f: &RepoFile| download::bytes_present(dir, sha, f, again.contains(&f.path));
+    let known = storage::read_meta(dir).unwrap_or_default().files;
+    let kept = versions::by_content(dir);
+    let bytes = |f: &RepoFile| {
+        let record = FileRecord::from(f);
+        let replace = again.contains(&f.path);
+        if !replace && kept.contains_key(&record) {
+            return f.size;
+        }
+        // Another version of the file doesn't count, even if it has the same size.
+        let outdated = known.get(&f.path).is_some_and(|r| *r != record);
+        download::bytes_present(dir, sha, f, replace || outdated)
+    };
     files.iter().map(|f| Arc::new(AtomicU64::new(bytes(f)))).collect()
 }
 
@@ -649,6 +682,10 @@ struct Run {
     meta: Mutex<(Meta, Instant)>,
     /// Has any file been put in place?
     changed: AtomicBool,
+    /// Where the version this one replaces was kept.
+    kept: Option<PathBuf>,
+    /// Files of all kept versions.
+    kept_files: HashMap<FileRecord, PathBuf>,
 }
 
 impl Run {
@@ -663,12 +700,23 @@ impl Run {
             Some(on_disk) if on_disk.incomplete && on_disk.sha == meta.sha => meta.files = on_disk.files.clone(),
             _ => meta.files.retain(|path, _| !job.again.contains(path)),
         }
+        let mut kept = None;
+        if let Some(old) = previous.as_ref().filter(|old| old.sha != meta.sha) {
+            let wanted = jobs.config.keep_versions != Some(0) && versions::worth_keeping(old);
+            if wanted && versions::loses_files(&old.files, &records(&job.files)) {
+                kept = Some(versions::keep(&dir, old)?);
+            }
+            meta.mixed = true;
+        } else {
+            meta.mixed = previous.as_ref().is_some_and(|old| old.mixed);
+        }
         fs::create_dir_all(&dir)
             .and_then(|()| storage::write_meta(&dir, &meta))
             .map_err(|e| Error::io("write to", &dir, e))?;
         jobs.shelf.forget(&job.name);
         let meta = Mutex::new((meta, Instant::now()));
-        Ok(Self { jobs, job, dir, created_dir, previous, meta, changed: AtomicBool::new(false) })
+        let kept_files = versions::by_content(&dir);
+        Ok(Self { jobs, job, dir, created_dir, previous, meta, changed: AtomicBool::new(false), kept, kept_files })
     }
 
     async fn fetch_all(&self) -> Result<(), Stop> {
@@ -707,7 +755,8 @@ impl Run {
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
-        if !self.already_have(file, cancel).await? {
+        let have = self.already_have(file, cancel).await?;
+        if !have && !self.reuse(file, cancel).await? {
             let fetch = Fetch {
                 hub: &self.jobs.hub,
                 repo_id: &self.job.meta.repo_id,
@@ -717,6 +766,8 @@ impl Run {
                 cancel,
             };
             fetch.run(file, done).await?;
+        }
+        if !have {
             self.changed.store(true, Relaxed);
         }
         done.store(file.size, Relaxed);
@@ -738,6 +789,21 @@ impl Run {
         });
         let have = have.await.map_err(|e| Stop::failed(format!("Internal error: {e}")))?;
         if cancel.is_cancelled() { Err(Stop::Cancelled) } else { Ok(have) }
+    }
+
+    /// Take the file from an old version, if one has it and it's still intact.
+    async fn reuse(&self, file: &RepoFile, cancel: &CancellationToken) -> Result<bool, Stop> {
+        let Some(kept) = self.kept_files.get(&FileRecord::from(file)) else { return Ok(false) };
+        if self.job.again.contains(&file.path) {
+            return Ok(false); // old versions share the damaged file
+        }
+        let (dir, kept, file, token) = (self.dir.clone(), kept.clone(), file.clone(), cancel.clone());
+        let reused = tokio::task::spawn_blocking(move || {
+            matches!(download::find_problem(&kept, &file, &token, |_| {}), Ok(None))
+                && versions::put_in_place(&dir, &kept, &file.path).is_ok()
+        });
+        let reused = reused.await.map_err(|e| Stop::failed(format!("Internal error: {e}")))?;
+        if cancel.is_cancelled() && !reused { Err(Stop::Cancelled) } else { Ok(reused) }
     }
 
     async fn record(&self, file: &RepoFile) -> Result<(), Stop> {
@@ -768,9 +834,14 @@ impl Run {
 
         if result.is_ok() {
             meta.incomplete = false;
+            meta.mixed = false;
             meta.downloaded_at = Some(now());
-            // Files that left the repo or the selection stay on disk, but are no longer checked.
-            meta.files = self.job.files.iter().map(|f| (f.path.clone(), FileRecord::from(f))).collect();
+            let files = records(&self.job.files);
+            // Files that left the repo go, if an old version holds them. Otherwise they stay, but
+            // are no longer checked.
+            versions::remove_dropped(dir, &meta.files, &files);
+            versions::share_repaired(dir, &self.job.again, &files);
+            meta.files = files;
         } else if untouched
             && self.created_dir
             && storage::partial_bytes(dir) == 0
@@ -779,15 +850,22 @@ impl Run {
             // Nothing was saved (a gated model, say), so don't leave an empty model on the shelf.
             let _ = fs::remove_dir_all(dir);
             return result;
-        } else if untouched && let Some(previous) = self.previous.filter(|m| !m.incomplete) {
+        } else if untouched && let Some(previous) = self.previous.filter(|m| !m.incomplete || self.kept.is_some()) {
             // The model is still exactly what it was before.
             meta = previous;
+            if let Some(kept) = &self.kept {
+                let _ = versions::delete_dir(dir, kept);
+            }
         }
 
         let saved = storage::write_meta(dir, &meta);
         if result.is_ok() {
             saved.map_err(|e| Stop::failed(format!("Downloaded, but can't write to {}: {e}", dir.display())))?;
             storage::clean_parts(dir);
+            versions::drop_duplicate(dir, &meta);
+            if let Some(limit) = self.jobs.config.keep_versions {
+                versions::prune(dir, limit);
+            }
         } else if let Err(err) = saved {
             tracing::warn!("can't write to {}: {err}", dir.display());
         }

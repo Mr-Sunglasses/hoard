@@ -23,6 +23,8 @@ services:
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       - MAX_PARALLEL_DOWNLOADS=${MAX_PARALLEL_DOWNLOADS:-2}
       - MIN_FREE_GB=${MIN_FREE_GB:-2}
+      - KEEP_VERSIONS=${KEEP_VERSIONS:-all}
+      - CHECK_EVERY_HOURS=${CHECK_EVERY_HOURS:-24}
 
     # Hardening: nothing in the container can be changed except the two volumes,
     # no Linux capabilities, and no way to gain privileges.

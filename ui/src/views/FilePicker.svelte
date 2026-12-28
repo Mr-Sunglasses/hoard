@@ -46,6 +46,8 @@
   const selected = new SvelteSet<string>(untrack(() => paths.filter(start.keep)));
 
   const chosen = $derived(repo.files.filter((f) => selected.has(f.path)));
+  // The model card and license come along anyway.
+  const nothingChosen = $derived(chosen.every((f) => f.always_saved) && !repo.files.every((f) => f.always_saved));
   const size = $derived(sum(chosen));
   // Hoard keeps some space free on the disk (MIN_FREE_GB on the server).
   const usable = $derived(library.disk && Math.max(0, library.disk.free - library.disk.reserve));
@@ -160,7 +162,7 @@
       {/if}
     </div>
   </div>
-  <button class="btn primary" disabled={!chosen.length || tooBig || starting} onclick={download}>
+  <button class="btn primary" disabled={nothingChosen || tooBig || starting} onclick={download}>
     <Icon name="down" />Add to hoard
   </button>
 </div>
@@ -173,9 +175,12 @@
     </div>
     {#each files as file (file.path)}
       <label class={["file-row", isWeight(file.path) && "weight"]}>
-        <input type="checkbox" bind:checked={() => selected.has(file.path), () => toggle(file.path)}>
+        <input type="checkbox" disabled={file.always_saved} bind:checked={() => selected.has(file.path), () => toggle(file.path)}>
         <Icon name={isWeight(file.path) ? "cube" : "file"} />
         <span class="path mono">{file.path}</span>
+        {#if file.always_saved}
+          <span class="tag" title="So you can tell later what this model is, and what you may do with it">always saved</span>
+        {/if}
         {#if file.pickle}<PickleTag />{/if}
         {#if flagged.some((f) => f.path === file.path)}<span class="tag danger">flagged</span>{/if}
         <span class="size">{format.bytes(file.size)}</span>

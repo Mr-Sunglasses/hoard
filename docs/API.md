@@ -12,10 +12,13 @@ The web UI uses this JSON API, and scripts can too.
 | `POST /api/downloads/clear` | Remove finished downloads from the list |
 | `GET /api/library` | Models on disk, plus disk space |
 | `GET /api/library/{name}/files` | Files in one model |
-| `GET /api/library/{name}/check` | Is a newer revision available? |
+| `GET /api/library/{name}/check` | Ask Hugging Face: is there an update, is the model still there? |
 | `POST /api/library/{name}/update` | Download the newer revision, or finish an unfinished download |
 | `POST` · `GET /api/library/{name}/verify` | Check the files against Hugging Face's checksums |
 | `POST /api/library/{name}/repair` | Download the files the check found damaged again |
+| `GET /api/library/{name}/versions` | Old versions kept by updates |
+| `POST /api/library/{name}/versions/{sha}/restore` | Make an old version the current one |
+| `DELETE /api/library/{name}/versions/{sha}` | Delete an old version |
 | `DELETE /api/library/{name}` | Delete a model from disk |
 | `GET` · `PUT` · `DELETE /api/settings/token` | Hugging Face token |
 | `GET /healthz` | Health check, needs no password |
@@ -50,11 +53,11 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 { "id": "org/name", "sha": "5f91d94...", "gated": false, "license": "apache-2.0",
   "pipeline_tag": "text-generation", "library_name": "transformers",
   "downloads": 100, "likes": 5, "in_library": true,
-  "files": [{ "path": "pytorch_model.bin", "size": 662, "pickle": true }],
+  "files": [{ "path": "pytorch_model.bin", "size": 662, "pickle": true, "always_saved": false }],
   "security": { "scanned": true, "issues": [{ "path": "training_args.bin", "level": "caution" }] } }
 ```
 
-`gated` is `false`, `"auto"` or `"manual"`. `pickle` marks files that can run code when loaded with `torch.load()`. `security` is Hugging Face's own scan of the repo.
+`gated` is `false`, `"auto"` or `"manual"`. `pickle` marks files that can run code when loaded with `torch.load()`. `always_saved` marks the model card and license files, which every download includes. `security` is Hugging Face's own scan of the repo.
 
 ## Downloads
 
@@ -64,7 +67,7 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 { "repo_id": "org/name", "revision": "main", "include": ["config.json", "*.safetensors"] }
 ```
 
-`include` takes exact paths or patterns (`*`, `?`, `[a-z]`). Leave it out for the whole repo. If the model is already on disk, the selection is merged with the saved one, and the job covers all of it. Returns the new job. Errors: `400` if no files match, `409` if this repo is already downloading, its files are being checked, or its folder holds a different repo, `507` if it would leave less than `MIN_FREE_GB` free (counting other active downloads).
+`include` takes exact paths or patterns (`*`, `?`, `[a-z]`). Leave it out for the whole repo. The model card and license come along either way. If the model is already on disk, the selection is merged with the saved one, and the job covers all of it. Returns the new job. Errors: `400` if no files match, `409` if this repo is already downloading, its files are being checked, or its folder holds a different repo, `507` if it would leave less than `MIN_FREE_GB` free (counting other active downloads).
 
 **`GET /api/downloads`** lists jobs since the server started, newest first:
 
@@ -91,22 +94,31 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
   "models": [{ "name": "org__name", "repo_id": "org/name",
                "managed": true, "incomplete": false, "downloading": false, "pickle": false,
                "size": 272629760, "partial_bytes": 0, "file_count": 12, "formats": ["safetensors"],
+               "version_count": 1, "version_bytes": 269060552,
+               "upstream": { "checked_at": "...", "gone_since": null, "moved_to": null, "update_available": false,
+                             "latest_sha": "...", "local_sha": "..." },
                "...": "plus every field from .hoard.json except files" }] }
 ```
 
 - `managed` is false for folders added by hand. Those have only the disk fields.
 - `incomplete` means the last download didn't finish. Call `update` to finish it. `partial_bytes` is the space its partly downloaded files take.
+- `version_bytes` is the space old versions take on top of `size`.
+- `upstream` is what Hugging Face last said, or `null` before the first check. `gone_since` is when it first said it doesn't have the model (deleted, taken down or private), `moved_to` the new id of a renamed one.
 - `problems` lists setup errors, such as a folder the server can't write to.
 - Summaries are cached for 5 minutes to avoid waking sleeping disks; add `?refresh=true` to rescan now.
 
 - **`GET /api/library/{name}/files`**: `[{ "path": "config.json", "size": 861 }]`
-- **`GET /api/library/{name}/check`**: `{ "update_available": true, "latest_sha": "...", "local_sha": "..." }`
-- **`POST /api/library/{name}/update`**: starts a download with the saved selection and returns the job.
+- **`GET /api/library/{name}/check`**: asks Hugging Face now, and returns the same fields as `upstream` above. A model that's gone is a normal answer with `gone_since` set; `503` means it couldn't be asked.
+- **`POST /api/library/{name}/update`**: starts a download with the saved selection and returns the job. The version it replaces is kept, unless `KEEP_VERSIONS=0`.
 - **`POST /api/library/{name}/verify`** starts a check in the background; poll **`GET`** for its progress:
   `{ "status": "running", "checked_bytes": 1048576, "total_bytes": 723675601, "file_count": 2, "problems": [], "error": null }`.
   `status` goes `waiting` → `running` → `done` or `error`. Each problem is `{ "path": "...", "issue": "missing" | "wrong size" | "changed or corrupted" }`. Checks run one at a time. `POST` returns `409` while the model is downloading or already being checked; `GET` returns `404` until a check has run, and again after the model's files change.
 - **`POST /api/library/{name}/repair`**: downloads the files the last check flagged again, from the same commit. The old ones stay until their replacements are verified. Returns the job.
-- **`DELETE /api/library/{name}`**: `409` while the model is downloading, queued or being checked. For a symlink, only the link is removed.
+- **`GET /api/library/{name}/versions`**, most recently replaced first:
+  `[{ "sha": "...", "downloaded_at": "...", "incomplete": false, "path": "/models/org__name/.hoard-versions/...", "file_count": 12, "size": 272629760, "own_bytes": 269060552 }]`.
+  `own_bytes` is what deleting it would free; the rest is shared with other versions.
+- **`POST /api/library/{name}/versions/{sha}/restore`**: swaps it with the current version, without internet. **`DELETE /api/library/{name}/versions/{sha}`** deletes it. Both return `409` while the model is downloading or being checked.
+- **`DELETE /api/library/{name}`**: deletes the model and its old versions. `409` while the model is downloading, queued or being checked. For a symlink, only the link is removed.
 
 `check`, `update`, `verify` and `repair` return `400` for folders added by hand.
 

@@ -12,6 +12,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 
 - **Pick only the files you need.** A GGUF repo can hold 40 GB of quantizations when you want one 2 GB file. Hoard preselects a sensible one (Q4_K_M) and shows the total before you download.
 - **Keep track of it all.** Size, format, license and revision of every model, update checks, and free disk space.
+- **Nothing gets lost.** Updating a model keeps the version you had, and you can go back to it offline. The model card and license are always saved along. Models that vanish from Hugging Face are flagged, so you know which copies are precious.
 - **Use it from any device.** It's a web page, so it works from a phone, with no SSH needed.
 - **Safe to interrupt, safe to keep.** Downloads resume from the exact byte after a stop, a crash or a lost connection. Every file is verified before it lands on your shelf, and can be checked again years later, offline.
 - **Plain files.** Normal folders with the repo's own file names, not a hash-named cache.
@@ -53,18 +54,24 @@ All settings go in `.env`. Only `PUID`/`PGID` are required.
 | `BIND_ADDRESS` / `PORT` | `0.0.0.0` / `8080` | Where Hoard listens. See [Security](#security). |
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused. |
+| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. |
+| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
 
-Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-compose.yml` to use another folder. `./config` holds the saved token and the download list, so keep it out of any shared folder.
+Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-compose.yml` to use another folder. `./config` holds the saved token, the download list and what Hugging Face last said about your models, so keep it out of any shared folder.
 
 ## Using Hoard
 
 **Browse.** Trending models load right away. Search, filter by task, or paste a repo id like `Qwen/Qwen2.5-7B-Instruct`. Models you already have are tagged *on your shelf*.
 
-**Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk.
+**Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk. The model card and license are always included.
 
 **Download.** The Downloads tab shows progress, speed and time left. Two downloads run at a time and the rest wait their turn. If the connection drops, Hoard retries by itself (after 15 s, 1 min and 5 min). After a restart or power cut, unfinished downloads continue on their own. **Stop** keeps what's there, and **Resume** continues from the same byte.
 
-**Library.** Click a row to see its files. ↻ checks for a newer revision, and **Update** fetches it with the same file selection. **Check files** compares every file with Hugging Face's checksums (saved with the model, so it works offline), and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
+**Library.** Click a row to see its files. Hoard asks once a day whether there's a newer revision (↻ asks right away), and **Update** fetches it with the same file selection. **Check files** compares every file with Hugging Face's checksums (saved with the model, so it works offline), and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
+
+**Old versions.** An update keeps the version you had. Open the model to see its old versions, go back to one (no internet needed), or delete it. Files that didn't change are stored only once, so a version takes only the space of what's different. Each one is a complete folder, `<model>/.hoard-versions/<commit>/`, that other programs can load. Don't edit model files in place: an unchanged file is the same file in every version. Set `KEEP_VERSIONS` to limit how many are kept.
+
+**Gone from Hugging Face.** This tag means Hugging Face no longer has the model: it was deleted, taken down or made private. Your copy keeps working, and Hoard warns you before you delete it. A renamed model is tagged *renamed* and still gets updates.
 
 **Pickle warnings.** `.bin`, `.pt` and `.pth` files use Python pickle, which can run code when loaded with `torch.load()`. Hoard tags them, warns before downloading them, and shows the results of Hugging Face's security scan. Prefer safetensors when a repo offers both.
 
@@ -147,6 +154,7 @@ What Hoard does on its own:
 | *"Hoard doesn't answer to this host name"* | You opened Hoard by a domain name. Add it to `ALLOWED_HOSTS`. |
 | *"Too many wrong passwords"* | Wait 15 minutes, or restart the container. If it happens to everyone at once behind a reverse proxy, set `TRUSTED_PROXIES`. |
 | *"Not enough space"* | Free some space, or lower `MIN_FREE_GB`. |
+| *"Can't keep the current version"* | The disk doesn't support hard links (exFAT, some network shares), or the files belong to another user. Fix the owner, or set `KEEP_VERSIONS=0` to replace old versions. |
 | Token settings are read-only | `HF_TOKEN` is set in `.env`. Remove it and restart to manage the token in the UI. |
 | A download failed | Hover the error for details, then **Resume**. Network errors are retried by themselves first. |
 | The page looks broken after an update | Hard-refresh (Ctrl/Cmd + Shift + R). |

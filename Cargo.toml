@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 ipnet = "2"
 futures-util = { version = "0.3", default-features = false }
 percent-encoding = "2"

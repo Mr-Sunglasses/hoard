@@ -28,11 +28,29 @@ const REPOS: Record<string, { files: Record<string, Buffer>; gated?: string; iss
   "acme/gated": { files: { "config.json": text("{}") }, gated: "manual" },
 };
 
+/** Changes the tests make: GET /_test/publish, /_test/remove, /_test/bring-back */
+const DIARY = "acme/diary";
+const diary = (day: number) => ({
+  files: {
+    "README.md": text("# Diary"),
+    "model.safetensors": weights(2 * MB, 10 + day),
+    ...(day === 1 && { "old.json": text("{}") }),
+  },
+});
+REPOS[DIARY] = diary(1);
+let latest = 1;
+let removed = false;
+const TEST_ACTIONS: Record<string, () => void> = {
+  publish: () => { REPOS[DIARY] = diary(++latest); },
+  remove: () => { removed = true; },
+  "bring-back": () => { removed = false; },
+};
+
 function info(id: string) {
   const { files, gated, issues } = REPOS[id]!;
   return {
     id,
-    sha: "1".repeat(40),
+    sha: String(id === DIARY ? latest : 1).repeat(40),
     gated: gated ?? false,
     pipeline_tag: "text-generation",
     downloads: 4610,
@@ -64,6 +82,11 @@ createServer((request, response) => {
     response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   };
 
+  const [, action] = url.pathname.match(/^\/_test\/(.+)$/) ?? [];
+  if (action) {
+    TEST_ACTIONS[action]!();
+    return json(200, {});
+  }
   if (url.pathname === "/api/whoami-v2") {
     if (request.headers.authorization !== `Bearer hf_${"good".repeat(6)}`) return json(401, {});
     return json(200, { name: "ada", auth: { accessToken: { displayName: "nas", role: "write" } } });
@@ -74,7 +97,11 @@ createServer((request, response) => {
     return json(200, Object.keys(REPOS).filter((id) => id.includes(query)).map(info));
   }
   const [, model] = url.pathname.match(/^\/api\/models\/([^/]+\/[^/]+)/) ?? [];
-  if (model) return REPOS[model] ? json(200, info(model)) : json(401, {});
+  if (model) {
+    if (REPOS[model] && !(model === DIARY && removed)) return json(200, info(model));
+    response.setHeader("x-error-message", "Invalid username or password.");
+    return json(401, {});
+  }
 
   const [, id, path] = url.pathname.match(/^\/([^/]+\/[^/]+)\/resolve\/[^/]+\/(.+)$/) ?? [];
   const data = REPOS[id ?? ""]?.files[path ?? ""];
