@@ -1,4 +1,4 @@
-# Weekly PRs for newer Rust crates, base images and CI actions (security fixes come right away).
+# Weekly PRs for newer Rust crates, UI packages, base images and CI actions (security fixes come right away).
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -6,6 +6,11 @@ updates:
     schedule: { interval: weekly }
     groups:
       rust: { patterns: ["*"] }
+  - package-ecosystem: npm
+    directory: /ui
+    schedule: { interval: weekly }
+    groups:
+      ui: { patterns: ["*"] }
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly }

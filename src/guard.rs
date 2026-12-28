@@ -25,11 +25,10 @@ use crate::{App, error::Error, selection::glob};
 const LOCAL_SUFFIXES: [&str; 7] = [".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".localhost"];
 
 const SECURITY_HEADERS: [(HeaderName, &str); 7] = [
-    // Scripts, styles, fonts and requests only from Hoard itself. Inline styles are allowed for
-    // computed values (progress widths, avatar colors); inline scripts are not.
+    // Scripts, styles, fonts and requests only from Hoard itself, and nothing inline.
     (
         header::CONTENT_SECURITY_POLICY,
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
          font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
          frame-ancestors 'none'",
     ),

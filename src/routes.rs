@@ -65,20 +65,23 @@ fn ok() -> Json<Value> {
 
 // ---------- web UI ----------
 
-/// Built into the binary. (Debug builds read the files from disk, so edits show on reload.)
+/// What `npm run build` made in ui/, built into the binary. (Debug builds read it from disk.)
 #[derive(RustEmbed)]
-#[folder = "ui/"]
+#[folder = "ui/dist/"]
+#[allow_missing = true] // the server can be worked on without Node.js
 struct Ui;
 
-/// The UI is several ES module files. Browsers revalidate them every time (cheap 304s),
-/// so an update never runs a mix of old and new modules.
 fn asset(path: &str, headers: &HeaderMap) -> Response {
     let Some(file) = Ui::get(path) else {
-        return Error::not_found("Not found").into_response();
+        let message = if path == "index.html" { "The web UI isn't built: see CONTRIBUTING.md" } else { "Not found" };
+        return Error::not_found(message).into_response();
     };
+    // Files in assets/ have a hash of their content in their name, so they never change. Browsers
+    // check the others every time (cheap 304s), so an update shows up at once.
+    let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
     let etag = format!("\"{}\"", &hex(&file.metadata.sha256_hash())[..32]);
     let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
-    let caching = [(header::CACHE_CONTROL, "no-cache".to_owned()), (header::ETAG, etag.clone())];
+    let caching = [(header::CACHE_CONTROL, cache.to_owned()), (header::ETAG, etag.clone())];
     // A proxy that compresses may turn the tag into a weak one: W/"…"
     if known.is_some_and(|tags| tags.split(',').any(|t| t.trim().trim_start_matches("W/") == etag)) {
         return (StatusCode::NOT_MODIFIED, caching).into_response();

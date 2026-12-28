@@ -1,11 +1,20 @@
 # Base images are pinned by digest so a rebuild gets exactly the same bits.
 # Dependabot opens a PR when a newer one is out (.github/dependabot.yml).
+
+# The web UI. It's the same for every platform, so it's always built on the machine's own.
+FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS ui
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY ui ./
+RUN npm run build
+
 FROM rust:1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 ARG TARGETARCH
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
-COPY ui ./ui
+COPY --from=ui /ui/dist ./ui/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=hoard-target-$TARGETARCH \
     cargo build --release --locked && cp target/release/hoard /hoard
