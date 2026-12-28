@@ -23,15 +23,29 @@ use crate::{
     storage,
 };
 
-/// Attempts in a row that get no new data before giving up.
-const MAX_ATTEMPTS: u32 = 6;
+/// Attempts in a row that get no new data before giving up. The job then waits longer (see jobs.rs).
+const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const HASH_BLOCK: usize = 1 << 20;
 
 #[derive(Debug, PartialEq)]
 pub enum Stop {
     Cancelled,
-    Failed(String),
+    Failed {
+        message: String,
+        /// Could trying again later help? (The network, say, but not a full disk.)
+        retry: bool,
+    },
+}
+
+impl Stop {
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::Failed { message: message.into(), retry: false }
+    }
+
+    pub fn later(message: impl Into<String>) -> Self {
+        Self::Failed { message: message.into(), retry: true }
+    }
 }
 
 /// How one attempt went wrong.
@@ -44,7 +58,7 @@ enum Trouble {
 }
 
 fn fatal(message: impl Into<String>) -> Trouble {
-    Trouble::Stop(Stop::Failed(message.into()))
+    Trouble::Stop(Stop::failed(message))
 }
 
 pub struct Fetch<'a> {
@@ -64,10 +78,11 @@ pub fn part_path(model_dir: &Path, sha: &str, file: &RepoFile) -> PathBuf {
     storage::parts_dir(model_dir).join(format!("{}.{content}.part", &path[..16]))
 }
 
-/// The file's bytes already on disk, judging by size alone.
-pub fn bytes_present(model_dir: &Path, sha: &str, file: &RepoFile) -> u64 {
+/// The file's bytes already on disk, judging by size alone. With `replace`, a file that's in place
+/// doesn't count, only what was fetched to replace it.
+pub fn bytes_present(model_dir: &Path, sha: &str, file: &RepoFile, replace: bool) -> u64 {
     match fs::metadata(model_dir.join(&file.path)) {
-        Ok(meta) if meta.is_file() && meta.len() == file.size => file.size,
+        Ok(meta) if !replace && meta.is_file() && meta.len() == file.size => file.size,
         _ => fs::metadata(part_path(model_dir, sha, file)).map_or(0, |m| m.len().min(file.size)),
     }
 }
@@ -97,7 +112,7 @@ impl Fetch<'_> {
                     trouble
                 }
                 (None, Err(Trouble::Stop(stop))) => return Err(stop),
-                (None, _) => return Err(Stop::Failed("Internal error while writing".into())),
+                (None, _) => return Err(Stop::failed("Internal error while writing")),
             };
 
             if part.len > before {
@@ -110,14 +125,14 @@ impl Fetch<'_> {
                 Trouble::StartOver(message) => {
                     part.clear().map_err(|e| write_failed(file, &e))?;
                     if started_over {
-                        return Err(Stop::Failed(message));
+                        return Err(Stop::failed(message));
                     }
                     started_over = true;
                     (message, None)
                 }
             };
             if failures >= MAX_ATTEMPTS {
-                return Err(Stop::Failed(message));
+                return Err(Stop::later(message));
             }
             let backoff = self.retry_delay * 2u32.pow(failures - 1);
             let wait = wait.unwrap_or(backoff).min(MAX_RETRY_DELAY);
@@ -133,7 +148,7 @@ impl Fetch<'_> {
         let (owned, done, cancel) = (file.clone(), done.clone(), self.cancel.clone());
         tokio::task::spawn_blocking(move || Part::open(&path, &owned, done, &cancel))
             .await
-            .map_err(|e| Stop::Failed(format!("Internal error: {e}")))?
+            .map_err(|e| Stop::failed(format!("Internal error: {e}")))?
             .map_err(|e| if self.cancel.is_cancelled() { Stop::Cancelled } else { write_failed(file, &e) })
     }
 
@@ -218,13 +233,16 @@ impl Fetch<'_> {
         let (target, owned) = (self.model_dir.join(&file.path), file.clone());
         tokio::task::spawn_blocking(move || part.finish(&target, &owned))
             .await
-            .map_err(|e| Stop::Failed(format!("Internal error: {e}")))?
+            .map_err(|e| Stop::failed(format!("Internal error: {e}")))?
             .map_err(|e| write_failed(file, &e))
     }
 }
 
 fn write_failed(file: &RepoFile, err: &io::Error) -> Stop {
-    Stop::Failed(format!("Can't save {}: {err}", file.path))
+    if matches!(err.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+        return Stop::failed("The disk is full");
+    }
+    Stop::failed(format!("Can't save {}: {err}", file.path))
 }
 
 fn range_start(response: &Response) -> Option<u64> {
@@ -266,7 +284,7 @@ impl Part {
         if part.len > part.size {
             part.clear()?;
         }
-        hash_file(&mut part.file, &mut part.hasher, cancel)?;
+        hash_file(&mut part.file, &mut part.hasher, cancel, |_| {})?;
         part.done.store(part.len, Relaxed);
         Ok(part)
     }
@@ -305,22 +323,38 @@ impl Part {
     }
 }
 
-/// Does the file on disk have the size and checksum the repo says?
-pub fn is_intact(path: &Path, file: &RepoFile, cancel: &CancellationToken) -> io::Result<bool> {
+/// Compare a file on disk with what the repo says. Returns what's wrong with it, if anything.
+/// `progress` is told how many bytes were read.
+pub fn find_problem(
+    path: &Path,
+    file: &RepoFile,
+    cancel: &CancellationToken,
+    progress: impl FnMut(u64),
+) -> io::Result<Option<&'static str>> {
     let mut handle = match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok(Some("missing"));
+        }
         other => other?,
     };
     let meta = handle.metadata()?;
-    if !meta.is_file() || meta.len() != file.size {
-        return Ok(false);
+    if !meta.is_file() {
+        return Ok(Some("missing"));
+    }
+    if meta.len() != file.size {
+        return Ok(Some("wrong size"));
     }
     let mut hasher = Hasher::new(file.checksum.as_ref(), file.size);
-    hash_file(&mut handle, &mut hasher, cancel)?;
-    Ok(hasher.matches(file.checksum.as_ref()))
+    hash_file(&mut handle, &mut hasher, cancel, progress)?;
+    Ok((!hasher.matches(file.checksum.as_ref())).then_some("changed or corrupted"))
 }
 
-fn hash_file(file: &mut File, hasher: &mut Hasher, cancel: &CancellationToken) -> io::Result<()> {
+fn hash_file(
+    file: &mut File,
+    hasher: &mut Hasher,
+    cancel: &CancellationToken,
+    mut progress: impl FnMut(u64),
+) -> io::Result<()> {
     if matches!(hasher, Hasher::None) {
         return Ok(());
     }
@@ -331,7 +365,10 @@ fn hash_file(file: &mut File, hasher: &mut Hasher, cancel: &CancellationToken) -
         }
         match file.read(&mut block)? {
             0 => return Ok(()),
-            n => hasher.update(&block[..n]),
+            n => {
+                hasher.update(&block[..n]);
+                progress(n as u64);
+            }
         }
     }
 }

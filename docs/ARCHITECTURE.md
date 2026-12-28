@@ -6,7 +6,7 @@ Hoard is one Rust program (Axum + Tokio) with the web UI built in. There's no da
 Browser ──JSON──▶ Hoard ──▶ Hugging Face API
                     │
                     ├──▶ downloads: 4 files at a time ──▶ /models/<org>__<name>/
-                    └──▶ reads and writes ─────────────▶ /models, /config/hf_token
+                    └──▶ reads and writes ─────────────▶ /models, /config/{hf_token,jobs.json}
 ```
 
 ## Code map
@@ -16,28 +16,33 @@ src/
 ├── main.rs        starts the server, stops it cleanly, `hoard healthcheck`
 ├── config.rs      settings from environment variables
 ├── routes.rs      the HTTP API and the built-in UI files
-├── guard.rs       password, host check, CSRF guard, security headers
+├── guard.rs       security headers, host check, password, CSRF guard
 ├── hub.rs         Hugging Face: which token to use, the API client, readable errors
-├── jobs.rs        download jobs: start, progress, stop, and how they end
+├── jobs.rs        download jobs: queue, retries, saved to /config/jobs.json
 ├── download.rs    fetching one file: resume, retry, verify
+├── verify.rs      checking saved files against their checksums
+├── claims.rs      one download, check or delete per model at a time
 ├── checksum.rs    SHA-256 and git blob ids
 ├── selection.rs   which files a selection covers
-├── storage.rs     the models folder: names, .hoard.json, sizes and formats
+├── storage.rs     the models folder: names, .hoard.json, sizes, disk space
 └── error.rs       one error type: a status code and a message
 tests/api/         the whole server, tested against a fake Hugging Face
 ui/
-├── index.html     page skeleton, pencil SVG filters, theme set before first paint
+├── index.html     page skeleton, pencil SVG filters
 ├── icons.svg      hand-drawn icon sprite
 ├── css/           theme (colors, fonts) · base (pencil outline) · components · views
 └── js/
     ├── main.js    entry point: theme, tabs, shortcuts, polling
+    ├── theme-init.js  sets the theme before first paint (a file, since the CSP forbids inline scripts)
     ├── state.js   shared state and a tiny on()/emit() event bus
     ├── lib/       no DOM: html`` templates, API client, formatting, file-selection rules
-    ├── ui/        modal, drawer, toasts, shared components
+    ├── ui/        modal, drawer, toasts, warning banner, shared components
     └── views/     library, browse, model panel, downloads, settings
 ```
 
-Routes stay thin: they check input and call `hub`, `storage` or `jobs`.
+Routes stay thin: they check input and call `hub`, `storage`, `jobs` or `verify`.
+
+**CI** (`.github/workflows/ci.yml`) runs on every push and pull request: formatting, clippy, the tests, a syntax check of the JavaScript, a vulnerability audit of the locked dependencies, and a start and stop of the hardened container. **Releases** (`release.yml`) run on a `v*` tag: the same checks, then a multi-arch image pushed to GHCR with provenance and an SBOM, and a GitHub release from `CHANGELOG.md`. See [Contributing](../CONTRIBUTING.md#releasing-maintainers).
 
 ## Run it locally
 
@@ -56,8 +61,8 @@ Before you commit: `cargo fmt`, `cargo clippy --all-targets` and `cargo test`. T
 
 Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus two extras:
 
-- `.hoard.json`: what Hoard downloaded. Written when a download starts, and again when it ends.
-- `.cache/hoard/`: unfinished files. Removed when the download finishes.
+- `.hoard.json`: what Hoard downloaded. While a download runs, or after one fails, it has `"incomplete": true`, so the model shows as *unfinished* instead of looking healthy.
+- `.cache/hoard/`: partly downloaded files. Removed when the download finishes.
 
 ```json
 {
@@ -70,7 +75,6 @@ Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus tw
   "library_name": "transformers",
   "gated": false,
   "downloaded_at": "2026-11-12T16:03:44+00:00",
-  "complete": true,
   "files": {
     "model.safetensors": { "size": 269060552, "checksum": "sha256:5af571cb…" }
   }
@@ -79,22 +83,42 @@ Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus tw
 
 - `revision` is the branch you asked for; `sha` is the commit you have. Update checks compare the two.
 - `include` is the file selection (`null` means the whole repo). Downloading more files into a model merges them into it, so updates refresh everything.
-- `complete` is false until every selected file is in place. Files from before version 0.2 don't have it, and count as complete.
-- `files` holds the checksum of each file as it was verified: `sha256:` for large files, `git:` (a git blob id) for the rest.
+- `files` holds every selected file with the checksum it was verified against: `sha256:` for large (LFS) files, `git:` (the git blob id) for the rest. Models from before version 1.0 don't have it until their first **Check files** or update.
 
-The library is a fresh scan of the folder on every request. Folders without `.hoard.json` are listed as *added by hand*. Hidden folders (like `.hf-home`, the Hugging Face cache) are skipped.
+The library is a scan of that folder, remembered for five minutes and redone whenever Hoard changes a model. Folders without `.hoard.json` are listed as *added by hand*. Hidden folders (like `.hf-home`, the Hugging Face cache) are skipped.
 
 ## Downloads
 
-1. `Jobs::start` fetches the repo's file list, sizes, checksums and current commit, checks that the selection fits on the disk, and marks the model as unfinished.
-2. Files are fetched from that exact commit, four at a time, so everything comes from the same revision even if the repo changes meanwhile. A file that's already there with the right checksum is skipped.
-3. Data goes to a `.part` file. If the connection breaks, the next request asks for the rest with a `Range` header, up to six times in a row without progress.
-4. A complete part is compared with its checksum, flushed to disk and renamed into place. Damaged data is thrown away and fetched once more.
-5. The job ends by updating `.hoard.json`. If nothing changed (stopped early, or a gated model), the model goes back to how it was.
+```
+queued ──▶ downloading ──▶ done
+              │  ▲
+              ▼  │   network trouble: tried again after 15 s, 1 min, 5 min
+           retrying
+              │
+              ▼
+       error / cancelled
+```
 
-**Stop** cancels the job and keeps its parts. A part is named after the file's path and checksum, so it's picked up again after a restart, but never mixed with another version of the file. Its content is read back first, so the final checksum covers all of it.
+1. `Jobs::start` fetches the file list, checksums and current commit, works out what isn't on disk yet, and refuses (`507`) if that plus the other active downloads would leave less than `MIN_FREE_GB`. Picking more files for a model you already have adds them to its selection, and the whole selection is counted, since files that changed upstream are fetched again too. The job joins the queue.
+2. At most `MAX_PARALLEL_DOWNLOADS` run at once, oldest first. When one starts, `.hoard.json` is marked incomplete.
+3. Files are fetched from that exact commit, four at a time, so everything comes from the same revision even if the repo changes meanwhile. A file that's already there with the right checksum is skipped.
+4. Data goes to a `.part` file. If the connection breaks, the next request asks for the rest with a `Range` header. After four attempts in a row without progress, the whole job waits (`retrying`) and tries again later. Errors where waiting can't help (gated, not found, disk full, permissions) end it right away.
+5. A complete part is compared with its checksum, flushed to disk and renamed into place. Damaged data is thrown away and fetched once more. The old version of a file stays until its replacement is verified.
+6. On success the incomplete mark goes away. If a job ends without having changed anything (stopped early, or a gated model), the model goes back to how it was.
 
-One download or delete per model at a time (a second gets `409`); different models download in parallel.
+A running download stops if free space falls below half of `MIN_FREE_GB`, in case something else is filling the disk.
+
+**Resuming:** a part is named after the file's path and checksum, so it's picked up again after a stop, a crash or an update of Hoard, but never mixed with another version of the file. Its content is read back first, so the final checksum covers all of it.
+
+**Restarts:** the job list is saved to `/config/jobs.json` on every status change, and at startup unfinished jobs are queued again, except ones that had started and whose folder has since been deleted. On `docker stop`, Hoard saves the list, freezes it so the interrupted downloads stay "unfinished" on disk, and stops them within a few seconds.
+
+**One thing at a time:** `claims.rs` makes sure a model is only being downloaded, checked or deleted, never two of those at once. A claim is released when the work ends, even if it crashes.
+
+## Verifying files
+
+`verify.rs` re-reads every selected file and compares it with the checksums in `.hoard.json`, so it needs no internet. For models saved before version 1.0, it asks Hugging Face for the checksums of the exact commit, once. It runs in the background, one model at a time to go easy on the disks, and the UI polls for progress. A file the disk can't read counts as damaged.
+
+**Repair** downloads the flagged files again from the same commit. The damaged ones stay in place until their replacements are verified. Starting a download clears the model's earlier check result.
 
 ## Token
 
@@ -104,32 +128,49 @@ A token saved from the UI is checked for format, then with Hugging Face (`whoami
 
 ## Request protection
 
-- **Password:** with `APP_PASSWORD` set, every request needs HTTP Basic auth. The check takes the same time whether the password is right or wrong.
-- **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers.
-- **Host names:** without a password, Hoard only answers to IP addresses, local names and `ALLOWED_HOSTS`. Otherwise a website could point its own domain at your server (DNS rebinding) and pass as Hoard.
-- **Framing:** other sites can't show Hoard in a frame.
-- **Paths:** folder names from URLs go through `storage::model_dir()`, which rejects anything that could leave the models folder. File names from repos are checked too.
+`guard.rs` does this on every request, in order:
+
+1. **Security headers:** a Content Security Policy that allows scripts, styles, fonts and requests only from Hoard itself (inline styles are allowed for computed widths and colors; inline scripts are not), `frame-ancestors 'none'` against clickjacking, `nosniff`, and `no-referrer`.
+2. **Host check:** the `Host` header must be an IP address, `localhost`, a single-word name, a local suffix (`.local`, `.lan`, `.home.arpa`, `.internal`…), or match `ALLOWED_HOSTS`. Otherwise the answer is `421`. This blocks DNS rebinding, where a website points its own domain at your server to reach Hoard from inside your browser.
+3. **Password:** with `APP_PASSWORD` set, every request except `/healthz` needs HTTP Basic auth. The comparison takes the same time whether the password is right or wrong. After 10 wrong passwords in 15 minutes, that address gets `429` until the window passes. Behind a reverse proxy every request comes from the proxy's address, so list the proxy in `TRUSTED_PROXIES`: for requests from it, the address is the last `X-Forwarded-For` entry that isn't a trusted proxy. Headers from anyone else are ignored, so they can't dodge the lockout with made-up addresses.
+4. **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers.
+5. **Cache headers:** `no-cache` for the UI, `no-store` for API responses.
+
+Folder names from URLs go through `storage::model_dir()`, and file paths from Hugging Face through `storage::is_safe_path()`, so nothing can reach outside `MODELS_DIR`.
+
+## Container
+
+The image holds one static binary and the CA certificates, nothing else. It runs as user 1000 by default; the compose file sets your own `PUID:PGID`. The compose file also sets these protections:
+
+- **Read-only filesystem:** only `/models` and `/config` are writable.
+- **No privileges:** all Linux capabilities dropped, `no-new-privileges`, and a process limit.
+- **Log rotation:** 3 × 10 MB. Requests aren't logged.
+- **Health check:** `hoard healthcheck` asks `/healthz`, since the image has no shell or curl.
+
+Base images are pinned by digest. Dependabot proposes updates for them, the Rust crates and the CI actions.
+
+If a folder isn't writable, Hoard still starts: it logs how to fix it and shows the problem in the UI.
 
 ## Frontend
 
-Plain HTML, CSS and ES modules, with no framework and no bundler. The server sends `Cache-Control: no-cache`, so after an update the browser never mixes old and new modules. Unchanged files come back as `304`s.
+Plain HTML, CSS and ES modules, with no framework and no bundler, and no inline scripts (the CSP forbids them). The server sends `Cache-Control: no-cache`, so after an update the browser never mixes old and new modules. Unchanged files come back as `304`s.
 
 - **Escaped templates.** Views build markup with `` html`…` `` from `lib/dom.js`, which escapes every value. Nested templates and arrays go in as-is, and `null`/`false` render nothing, so optional parts read `${cond && html`…`}`. Use `raw()` only for trusted markup like icons.
 - **Views stay separate.** They talk through events on `state.js` (`library:changed`, `downloads:changed`), and buttons switch tabs with `data-goto="browse"`.
 - **Logic apart from DOM.** Formatting and file-selection rules live in `lib/`.
-- **Data flow.** `GET /api/downloads` is polled every 1.5 s and drives the badge, the list and library refreshes. Search waits 400 ms after typing and ignores responses that arrive out of order.
+- **Data flow.** `GET /api/downloads` is polled every 1.5 s while the page is visible, and drives the badge, the list and library refreshes. Search waits 400 ms after typing and ignores responses that arrive out of order.
 
 **The hand-drawn look:**
 
 - **Pencil outlines:** `.sk` draws its border on `::before`/`::after` with uneven radii. An SVG turbulence filter (`#rough`, inline in `index.html` because CSS can only reference filters in the same page) makes it wobble without blurring text.
 - **Highlighter:** a slightly rotated yellow block behind the active tab and primary buttons.
 - **Shading:** progress bars use `repeating-linear-gradient` hatching.
-- **Themes:** CSS variables in `theme.css`. An inline script sets `data-theme` before first paint, so there's no flash.
+- **Themes:** CSS variables in `theme.css`. `theme-init.js`, loaded before the stylesheets, sets `data-theme` before first paint, so there's no flash.
 
 ## Known limits
 
-- The job list lives in memory; after a restart, resume unfinished models from the library.
-- Files deleted from a repo upstream stay on disk after an update.
 - Downloads use plain HTTPS, not Hugging Face's Xet protocol.
 - An update replaces the old revision.
+- Files deleted from a repo upstream stay on disk after an update.
+- Library summaries are cached for 5 minutes, so changes made outside Hoard can take that long to show up (`GET /api/library?refresh=true` rescans at once). Whether the folders are writable is tested by writing a file, so once that passes it isn't tested again until a restart.
 - Search covers models only, not datasets or Spaces.

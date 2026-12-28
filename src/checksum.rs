@@ -2,10 +2,12 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub enum Checksum {
     Sha256(String),
     Git(String),
@@ -23,6 +25,24 @@ impl fmt::Display for Checksum {
         match self {
             Self::Sha256(hex) => write!(f, "sha256:{hex}"),
             Self::Git(hex) => write!(f, "git:{hex}"),
+        }
+    }
+}
+
+impl From<Checksum> for String {
+    fn from(checksum: Checksum) -> Self {
+        checksum.to_string()
+    }
+}
+
+impl TryFrom<String> for Checksum {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match text.split_once(':') {
+            Some(("sha256", hex)) => Ok(Self::Sha256(hex.into())),
+            Some(("git", hex)) => Ok(Self::Git(hex.into())),
+            _ => Err(format!("unknown checksum {text:?}")),
         }
     }
 }
@@ -82,6 +102,7 @@ mod tests {
             hasher.update(b"lo");
             assert!(hasher.matches(Some(&expected)));
             assert!(!Hasher::new(Some(&expected), 5).matches(Some(&expected)));
+            assert_eq!(Checksum::try_from(expected.to_string()), Ok(expected));
         }
     }
 }

@@ -7,21 +7,32 @@
 //! ```
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::error::{Error, Result};
+use crate::{
+    checksum::Checksum,
+    config::Config,
+    error::{Error, Result},
+    hub::RepoFile,
+};
 
 pub const META_FILE: &str = ".hoard.json";
 const CACHE_DIR: &str = ".cache";
+/// Folders changed outside Hoard are scanned again at most this often.
+const SUMMARY_LIFETIME: Duration = Duration::from_secs(300);
 
 // ---------- names ----------
 
@@ -63,7 +74,13 @@ pub struct FileRecord {
     pub checksum: Option<String>,
 }
 
-/// `.hoard.json`. Files written by older versions lack `complete` and `files`.
+impl From<&RepoFile> for FileRecord {
+    fn from(file: &RepoFile) -> Self {
+        Self { size: file.size, checksum: file.checksum.as_ref().map(Checksum::to_string) }
+    }
+}
+
+/// `.hoard.json`. Files written by older versions lack `files`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Meta {
     #[serde(default)]
@@ -81,9 +98,11 @@ pub struct Meta {
     #[serde(default)]
     pub gated: bool,
     pub downloaded_at: Option<String>,
-    /// False from the moment a download starts until every file is in place.
-    #[serde(default = "yes")]
-    pub complete: bool,
+    /// True from the moment a download runs until every file is in place, so an unfinished model
+    /// never looks like a healthy one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
+    /// Every selected file, once it's in place and verified.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, FileRecord>,
     /// Anything Hoard doesn't know is kept as it is.
@@ -91,8 +110,8 @@ pub struct Meta {
     pub extra: Map<String, Value>,
 }
 
-fn yes() -> bool {
-    true
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn main_branch() -> String {
@@ -161,13 +180,17 @@ pub fn partial_bytes(dir: &Path) -> u64 {
 pub fn clean_parts(dir: &Path) {
     let _ = fs::remove_dir_all(parts_dir(dir));
     let _ = fs::remove_dir(dir.join(CACHE_DIR)); // only if empty
+    clean_legacy_parts(dir);
+}
+
+/// Returns the bytes freed.
+pub fn clean_legacy_parts(dir: &Path) -> u64 {
     // Another tool could be downloading here with huggingface_hub, so only take old ones.
     let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
-    for (path, meta) in legacy_parts(dir) {
-        if meta.modified().is_ok_and(|t| t < an_hour_ago) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    legacy_parts(dir)
+        .filter(|(path, meta)| meta.modified().is_ok_and(|t| t < an_hour_ago) && fs::remove_file(path).is_ok())
+        .map(|(_, meta)| meta.len())
+        .sum()
 }
 
 // ---------- scanning ----------
@@ -179,7 +202,7 @@ fn format_of(path: &str) -> Option<&'static str> {
         "safetensors" => "safetensors",
         "gguf" => "gguf",
         "bin" => "bin",
-        "pt" | "pth" => "pytorch",
+        "pt" | "pth" | "ckpt" => "pytorch",
         "onnx" => "onnx",
         "h5" | "keras" => "keras",
         "msgpack" => "flax",
@@ -189,10 +212,17 @@ fn format_of(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Formats built on Python pickle: loading them with torch.load() can run arbitrary code.
+pub fn is_pickle(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(extension.as_deref(), Some("bin" | "pt" | "pth" | "ckpt" | "pkl" | "pickle"))
+}
+
 #[derive(Serialize)]
 pub struct FileEntry {
     pub path: String,
     pub size: u64,
+    pub pickle: bool,
 }
 
 /// Every file of a model, sorted by path, without Hoard's own files.
@@ -210,7 +240,8 @@ pub fn list_files(dir: &Path) -> Vec<FileEntry> {
                 && let Ok(meta) = fs::metadata(entry.path())
                 && meta.is_file()
             {
-                out.push(FileEntry { path: format!("{prefix}{name}"), size: meta.len() });
+                let path = format!("{prefix}{name}");
+                out.push(FileEntry { size: meta.len(), pickle: is_pickle(&path), path });
             }
         }
     }
@@ -221,7 +252,7 @@ pub fn list_files(dir: &Path) -> Vec<FileEntry> {
 }
 
 /// One library entry: the saved metadata plus what's actually on disk.
-pub fn summarize(dir: &Path, downloading: bool) -> Value {
+fn summarize(dir: &Path) -> Map<String, Value> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let meta = read_meta(dir);
     let files = list_files(dir);
@@ -237,46 +268,157 @@ pub fn summarize(dir: &Path, downloading: bool) -> Value {
         ("name", json!(name)),
         ("repo_id", json!(repo_id)),
         ("managed", json!(meta.is_some())), // false for folders copied in by hand
-        ("complete", json!(meta.is_none_or(|m| m.complete))),
+        ("incomplete", json!(meta.is_some_and(|m| m.incomplete))),
         ("size", json!(files.iter().map(|f| f.size).sum::<u64>())),
         ("partial_bytes", json!(partial_bytes(dir))),
         ("file_count", json!(files.len())),
         ("formats", json!(formats)),
-        ("downloading", json!(downloading)),
+        ("pickle", json!(files.iter().any(|f| f.pickle))),
     ] {
         entry.insert(key.into(), value);
     }
-    Value::Object(entry)
+    entry
 }
 
-/// Every model folder, sorted by name. Hidden folders (like .hf-home) are skipped.
-pub fn model_folders(models_dir: &Path) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(models_dir).map_err(|e| Error::io("create", models_dir, e))?;
-    let mut folders: Vec<_> = fs::read_dir(models_dir)
-        .map_err(|e| Error::io("read", models_dir, e))?
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    folders.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-    Ok(folders)
+pub fn human(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if size < 1024.0 {
+            return if unit == "B" { format!("{bytes} B") } else { format!("{size:.1} {unit}") };
+        }
+        size /= 1024.0;
+    }
+    format!("{size:.1} TB")
 }
+
+// ---------- the shelf ----------
 
 #[derive(Serialize)]
 pub struct Disk {
     pub total: u64,
     pub used: u64,
     pub free: u64,
+    /// Space Hoard always keeps free (MIN_FREE_GB).
+    pub reserve: u64,
 }
 
-pub fn disk_usage(path: &Path) -> Result<Disk> {
-    let fs = rustix::fs::statvfs(path).map_err(|e| Error::io("read disk space of", path, e.into()))?;
-    Ok(Disk {
-        total: fs.f_blocks * fs.f_frsize,
-        used: (fs.f_blocks - fs.f_bfree) * fs.f_frsize,
-        free: fs.f_bavail * fs.f_frsize,
-    })
+/// The models folder as a whole.
+pub struct Shelf {
+    pub models_dir: PathBuf,
+    config_dir: PathBuf,
+    reserve: u64,
+    /// Scanning every model on each page load would wake sleeping disks, so summaries are kept.
+    /// Hoard forgets a folder's summary whenever it changes it.
+    summaries: Mutex<Summaries>,
+    /// Once both folders were writable, stop testing on every library load.
+    setup_ok: AtomicBool,
+}
+
+#[derive(Default)]
+struct Summaries {
+    known: HashMap<String, (Instant, Map<String, Value>)>,
+    /// Counts changes, so a scan that was running during one isn't kept.
+    changes: u64,
+}
+
+impl Shelf {
+    pub fn new(config: &Config) -> Self {
+        Self {
+            models_dir: config.models_dir.clone(),
+            config_dir: config.config_dir.clone(),
+            reserve: config.min_free_bytes,
+            summaries: Mutex::default(),
+            setup_ok: AtomicBool::new(false),
+        }
+    }
+
+    /// Every model folder, sorted by name. Hidden folders (like .hf-home) are skipped.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        let mut folders: Vec<_> = fs::read_dir(&self.models_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        folders.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        folders
+    }
+
+    pub fn summary(&self, dir: &Path) -> Map<String, Value> {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let changes = {
+            let summaries = self.summaries.lock().unwrap();
+            match summaries.known.get(&*name) {
+                Some((at, summary)) if at.elapsed() < SUMMARY_LIFETIME => return summary.clone(),
+                _ => summaries.changes,
+            }
+        };
+        let summary = summarize(dir);
+        let mut summaries = self.summaries.lock().unwrap();
+        if summaries.changes == changes {
+            summaries.known.insert(name.into_owned(), (Instant::now(), summary.clone()));
+        }
+        summary
+    }
+
+    /// This folder changed.
+    pub fn forget(&self, name: &str) {
+        let mut summaries = self.summaries.lock().unwrap();
+        summaries.known.remove(name);
+        summaries.changes += 1;
+    }
+
+    pub fn forget_all(&self) {
+        let mut summaries = self.summaries.lock().unwrap();
+        summaries.known.clear();
+        summaries.changes += 1;
+    }
+
+    pub fn disk(&self) -> Result<Disk> {
+        // Before the models folder exists, its disk is that of the nearest folder that does.
+        let path = self.models_dir.ancestors().find(|p| p.exists()).unwrap_or(&self.models_dir);
+        let fs = rustix::fs::statvfs(path).map_err(|e| Error::io("read the disk space of", path, e.into()))?;
+        Ok(Disk {
+            total: fs.f_blocks * fs.f_frsize,
+            used: (fs.f_blocks - fs.f_bfree) * fs.f_frsize,
+            free: fs.f_bavail * fs.f_frsize,
+            reserve: self.reserve,
+        })
+    }
+
+    /// Folders the server can't write to, explained so the UI and the log can say how to fix it.
+    ///
+    /// Testing means writing a file, which would wake sleeping disks, so after one clean result it
+    /// isn't repeated. While there are problems it is, so a fix shows up at once.
+    pub fn setup_problems(&self) -> Vec<String> {
+        if self.setup_ok.load(Relaxed) {
+            return Vec::new();
+        }
+        let who = format!("{}:{}", rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
+        let folders = [(&self.models_dir, "save models"), (&self.config_dir, "save the token and download list")];
+        let problems: Vec<_> = folders
+            .into_iter()
+            .filter_map(|(folder, purpose)| {
+                let err = test_write(folder).err()?;
+                Some(format!(
+                    "Can't write to {} ({err}), so Hoard can't {purpose}. \
+                     Make it writable for user {who}, e.g. `sudo chown -R {who} <host folder>`.",
+                    folder.display()
+                ))
+            })
+            .collect();
+        self.setup_ok.store(problems.is_empty(), Relaxed);
+        problems
+    }
+}
+
+fn test_write(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let file = folder.join(".hoard-write-test");
+    fs::write(&file, "")?;
+    fs::remove_file(&file)
 }
 
 #[cfg(test)]
@@ -312,9 +454,15 @@ mod tests {
         )
         .unwrap();
         let meta = read_meta(dir.path()).unwrap();
-        assert!(meta.complete);
+        assert!(!meta.incomplete);
         write_meta(dir.path(), &meta).unwrap();
         assert_eq!(read_meta(dir.path()).unwrap().extra["mine"], 1);
+    }
+
+    #[test]
+    fn sizes_and_pickles() {
+        assert_eq!((human(12), human(1536), human(5 << 40)), ("12 B".into(), "1.5 KB".into(), "5.0 TB".into()));
+        assert!(is_pickle("a/pytorch_model.BIN") && is_pickle("x.ckpt") && !is_pickle("x.safetensors"));
     }
 
     #[test]
@@ -322,6 +470,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(META_FILE), "{\"repo_id\": \"o/").unwrap();
         assert!(read_meta(dir.path()).is_none());
-        assert_eq!(summarize(dir.path(), false)["managed"], false);
+        assert_eq!(summarize(dir.path())["managed"], false);
     }
 }

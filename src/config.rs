@@ -1,6 +1,8 @@
 //! Settings, read once from the environment.
 
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, net::IpAddr, path::PathBuf, time::Duration};
+
+use ipnet::IpNet;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -12,14 +14,45 @@ pub struct Config {
     /// HF_TOKEN from the server admin. Wins over a token saved from the UI.
     pub env_token: Option<String>,
     pub hf_endpoint: String,
-    /// Extra host names Hoard may be reached under when it has no password (see guard.rs).
+    /// Extra host names Hoard may be reached under ("*.example.com" allowed, "*" = any).
     pub allowed_hosts: Vec<String>,
-    /// First wait before retrying a broken transfer; doubles every time.
+    /// Reverse proxies whose X-Forwarded-For header is believed, so the password lockout sees each
+    /// visitor's own address instead of the proxy's.
+    pub trusted_proxies: Vec<IpNet>,
+    /// How many downloads run at once; the rest wait in a queue.
+    pub max_parallel_downloads: usize,
+    /// Space always kept free on the models disk. Downloads that would eat into it are refused.
+    pub min_free_bytes: u64,
+    /// The unit all retry delays are based on (one second, except in tests).
     pub retry_delay: Duration,
 }
 
 fn var(name: &str) -> Option<String> {
     env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// A comma-separated setting.
+fn list(name: &str) -> Vec<String> {
+    let value = var(name).unwrap_or_default();
+    value.split(',').map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect()
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    var(name).map_or(default, |v| {
+        v.parse().unwrap_or_else(|_| {
+            tracing::error!("{name} should be a whole number, not {v:?}; using {default}");
+            default
+        })
+    })
+}
+
+/// "10.0.0.5" or "172.16.0.0/12"
+fn network(text: &str) -> Option<IpNet> {
+    let parsed = text.parse().ok().or_else(|| text.parse::<IpAddr>().ok().map(IpNet::from));
+    if parsed.is_none() {
+        tracing::error!("Ignoring {text:?} in TRUSTED_PROXIES: not an IP address or network");
+    }
+    parsed
 }
 
 impl Config {
@@ -35,10 +68,23 @@ impl Config {
                 .unwrap_or_else(|| "https://huggingface.co".into())
                 .trim_end_matches('/')
                 .to_owned(),
-            allowed_hosts: var("ALLOWED_HOSTS")
-                .map(|v| v.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect())
-                .unwrap_or_default(),
+            allowed_hosts: list("ALLOWED_HOSTS"),
+            trusted_proxies: list("TRUSTED_PROXIES").iter().filter_map(|p| network(p)).collect(),
+            max_parallel_downloads: number("MAX_PARALLEL_DOWNLOADS", 2).max(1) as usize,
+            min_free_bytes: number("MIN_FREE_GB", 2) << 30,
             retry_delay: Duration::from_secs(1),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn networks() {
+        assert_eq!(network("10.0.0.5"), Some("10.0.0.5/32".parse().unwrap()));
+        assert_eq!(network("172.16.0.0/12"), Some("172.16.0.0/12".parse().unwrap()));
+        assert_eq!(network("nonsense"), None);
     }
 }

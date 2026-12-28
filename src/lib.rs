@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 pub mod checksum;
+pub mod claims;
 pub mod config;
 pub mod download;
 pub mod error;
@@ -12,18 +15,27 @@ pub mod jobs;
 pub mod routes;
 pub mod selection;
 pub mod storage;
+pub mod verify;
 
 pub struct App {
     pub config: Arc<config::Config>,
     pub hub: Arc<hub::Hub>,
-    pub jobs: jobs::Jobs,
+    pub shelf: Arc<storage::Shelf>,
+    pub claims: claims::Claims,
+    pub checks: Arc<verify::Checks>,
+    pub jobs: Arc<jobs::Jobs>,
+    pub lockout: guard::Lockout,
 }
 
 impl App {
     pub fn new(config: config::Config) -> Arc<Self> {
+        let closing = CancellationToken::new();
         let config = Arc::new(config);
         let hub = Arc::new(hub::Hub::new(&config));
-        let jobs = jobs::Jobs::new(config.clone(), hub.clone());
-        Arc::new(Self { config, hub, jobs })
+        let shelf = Arc::new(storage::Shelf::new(&config));
+        let claims = claims::Claims::default();
+        let checks = Arc::new(verify::Checks::new(hub.clone(), closing.clone()));
+        let jobs = jobs::Jobs::new(config.clone(), hub.clone(), shelf.clone(), checks.clone(), claims.clone(), closing);
+        Arc::new(Self { config, hub, shelf, claims, checks, jobs: Arc::new(jobs), lockout: Default::default() })
     }
 }

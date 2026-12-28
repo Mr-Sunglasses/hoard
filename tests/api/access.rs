@@ -27,7 +27,7 @@ async fn other_websites_are_kept_out() {
     assert_eq!(clear().send().await.unwrap().status(), 403);
     assert_eq!(clear().header("X-Requested-With", "hoard").send().await.unwrap().status(), 200);
     let rebinding = clear().header("X-Requested-With", "hoard").header("Host", "evil.example");
-    assert_eq!(rebinding.send().await.unwrap().status(), 403);
+    assert_eq!(rebinding.send().await.unwrap().status(), 421);
 }
 
 #[tokio::test]
@@ -36,6 +36,8 @@ async fn web_ui() {
     let page = w.client.get(&w.url).send().await.unwrap();
     assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
     assert_eq!(page.headers()["x-frame-options"], "DENY");
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'self';") && csp.contains("frame-ancestors 'none'"));
     let etag = page.headers()["etag"].clone();
     let again = w.client.get(&w.url).header("If-None-Match", etag).send().await.unwrap();
     assert_eq!(again.status(), 304);
@@ -61,8 +63,10 @@ async fn browsing() {
     let repo = w.get(&format!("/api/repo?repo_id={REPO}")).await;
     assert_eq!(
         (&repo["in_library"], &repo["gated"], &repo["files"][0]),
-        (&json!(false), &json!(false), &json!({ "path": "config.json", "size": 8 }))
+        (&json!(false), &json!(false), &json!({ "path": "config.json", "size": 8, "pickle": false }))
     );
+
+    assert_eq!(repo["security"], json!({ "scanned": true, "issues": [{ "path": "a.bin", "level": "unsafe" }] }));
 
     assert_eq!(w.call("GET", "/api/repo?repo_id=a/b/c", None).await.0, 400);
     let (status, body) = w.call("GET", "/api/repo?repo_id=nobody/nothing", None).await;
@@ -128,4 +132,29 @@ async fn the_token_goes_to_hugging_face_but_not_to_its_cdn() {
     assert_eq!(w.finished().await["status"], "done");
     w.assert_intact("model.safetensors");
     assert_eq!(w.fake.lock().unwrap().tokens, (Some(format!("Bearer {GOOD_TOKEN}")), None));
+}
+
+#[tokio::test]
+async fn ten_wrong_passwords_lock_that_visitor_out() {
+    let w = World::with(|c| {
+        c.app_password = Some("right".into());
+        c.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap()];
+    })
+    .await;
+    let get = |visitor: &str, password: Option<&str>| {
+        let request = w.client.get(format!("{}/api/downloads", w.url)).header("X-Forwarded-For", visitor);
+        password.map_or(request.try_clone().unwrap(), |p| request.basic_auth("me", Some(p))).send()
+    };
+    for _ in 0..15 {
+        assert_eq!(get("10.1.1.1", None).await.unwrap().status(), 401, "no password isn't a wrong one");
+    }
+    for _ in 0..10 {
+        assert_eq!(get("10.1.1.1", Some("wrong")).await.unwrap().status(), 401);
+    }
+    let locked = get("10.1.1.1", Some("right")).await.unwrap();
+    assert_eq!(locked.status(), 429);
+    assert!(locked.headers()["retry-after"].to_str().unwrap().parse::<u32>().unwrap() > 0);
+    let other = get("10.1.1.2", Some("right")).await.unwrap();
+    assert_eq!(other.status(), 200);
+    assert_eq!(other.headers()["cache-control"], "no-store");
 }

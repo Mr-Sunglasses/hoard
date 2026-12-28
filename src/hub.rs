@@ -47,7 +47,7 @@ pub struct TokenOwner {
     pub role: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepoFile {
     pub path: String,
     pub size: u64,
@@ -66,6 +66,20 @@ pub struct ModelInfo {
     pub downloads: Option<u64>,
     pub likes: Option<u64>,
     pub files: Vec<RepoFile>,
+    pub security: Security,
+}
+
+/// Hugging Face's own malware and pickle scan of a repo.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Security {
+    pub scanned: bool,
+    pub issues: Vec<SecurityIssue>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SecurityIssue {
+    pub path: String,
+    pub level: Option<String>,
 }
 
 impl ModelInfo {
@@ -109,6 +123,8 @@ struct RawModel {
     card_data: Value,
     downloads: Option<u64>,
     likes: Option<u64>,
+    #[serde(default)]
+    security_repo_status: Value,
     #[serde(default)]
     siblings: Vec<RawFile>,
 }
@@ -237,7 +253,7 @@ impl Hub {
             return Err(Error::bad_request("That isn't a valid repo id. It should look like org/name"));
         }
         let url = format!("{}/api/models/{repo_id}/revision/{}", self.endpoint, encode(revision));
-        let request = self.get(url).query(&[("blobs", "true")]).timeout(API_TIMEOUT);
+        let request = self.get(url).query(&[("blobs", "true"), ("securityStatus", "true")]).timeout(API_TIMEOUT);
         let raw: RawModel = read_json(check(send(request).await?)?).await?;
 
         let sha = raw.sha.ok_or_else(|| bad_gateway("Hugging Face didn't say which commit this is"))?;
@@ -255,6 +271,7 @@ impl Hub {
             library_name: raw.library_name,
             downloads: raw.downloads,
             likes: raw.likes,
+            security: security(&raw.security_repo_status),
             files,
         })
     }
@@ -319,6 +336,19 @@ fn license(card: &Value) -> Option<String> {
         Value::String(name) => Some(name.clone()),
         Value::Array(names) => Some(names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
         _ => None,
+    }
+}
+
+fn security(status: &Value) -> Security {
+    let issues = status["filesWithIssues"].as_array().into_iter().flatten();
+    Security {
+        scanned: status["scansDone"].as_bool().unwrap_or(false),
+        issues: issues
+            .filter_map(|issue| {
+                let level = issue["level"].as_str().map(str::to_owned);
+                Some(SecurityIssue { path: issue["path"].as_str()?.to_owned(), level })
+            })
+            .collect(),
     }
 }
 

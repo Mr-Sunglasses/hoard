@@ -17,7 +17,7 @@ async fn downloads_a_whole_repo() {
         w.assert_intact(path);
     }
     let meta = w.meta();
-    assert_eq!(meta["complete"], true);
+    assert!(meta.get("incomplete").is_none());
     assert_eq!(meta["license"], "mit, other");
     assert!(meta["files"]["config.json"]["checksum"].as_str().unwrap().starts_with("git:"));
     assert!(meta["files"]["model.safetensors"]["checksum"].as_str().unwrap().starts_with("sha256:"));
@@ -40,7 +40,7 @@ async fn stop_keeps_the_data_and_starting_again_resumes() {
     // The shelf says it's unfinished instead of passing it off as a model added by hand.
     let model = &w.shelf().await[FOLDER];
     assert_eq!(model["managed"], true);
-    assert_eq!(model["complete"], false);
+    assert_eq!(model["incomplete"], true);
     assert_eq!(model["partial_bytes"], 120_000);
 
     w.requests();
@@ -51,7 +51,7 @@ async fn stop_keeps_the_data_and_starting_again_resumes() {
     assert_eq!(w.requests(), [("model.safetensors".to_owned(), 120_000)]);
     w.assert_intact("model.safetensors");
     let model = &w.shelf().await[FOLDER];
-    assert_eq!((&model["complete"], &model["partial_bytes"]), (&json!(true), &json!(0)));
+    assert_eq!((&model["incomplete"], &model["partial_bytes"]), (&json!(false), &json!(0)));
 }
 
 #[tokio::test]
@@ -117,7 +117,8 @@ async fn gives_up_when_retrying_gets_nowhere() {
     let job = w.finished().await;
     assert_eq!(job["status"], "error");
     assert!(job["error"].as_str().unwrap().contains("connection"), "{job}");
-    assert_eq!(w.requests().len(), 6);
+    assert_eq!(w.requests().len(), 16, "4 quick attempts, and 3 later rounds of them");
+    assert_eq!(job["attempt"], 4);
 }
 
 #[tokio::test]
@@ -145,11 +146,11 @@ async fn a_folder_that_cannot_be_written_does_not_block_the_model() {
     let w = World::new().await;
     fs::write(w.model(), "a file where the folder should go").unwrap();
     for _ in 0..2 {
-        let (status, body) = w.call("POST", "/api/downloads", Some(json!({ "repo_id": REPO }))).await;
-        assert_eq!(status, 500);
-        assert!(body["detail"].as_str().unwrap().starts_with("Can't write to"), "{body}");
+        w.download(Value::Null).await;
+        let job = w.finished().await;
+        assert_eq!(job["status"], "error");
+        assert!(job["error"].as_str().unwrap().starts_with("Can't write to"), "{job}");
     }
-    assert_eq!(w.get("/api/downloads").await, json!([]));
 }
 
 #[tokio::test]
@@ -171,7 +172,7 @@ async fn adding_files_merges_the_selection_and_counts_what_is_there() {
 
     let job = w.download(json!(["*.onnx"])).await;
     assert_eq!(job["include"], json!(["*.onnx", "config.json"]));
-    assert_eq!((&job["total_bytes"], &job["done_bytes"]), (&json!(100_008), &json!(8)));
+    assert_eq!((&job["total_bytes"], &job["needed_bytes"]), (&json!(100_008), &json!(100_000)));
     assert_eq!(w.finished().await["status"], "done");
     assert_eq!(w.requests(), [("onnx/model.onnx".to_owned(), 0)], "config.json isn't fetched again");
 }
@@ -231,4 +232,128 @@ async fn repo_files_cannot_escape_the_model_folder() {
     assert_eq!(job["file_count"], 3);
     assert_eq!(w.finished().await["status"], "done");
     assert_eq!(w.meta()["repo_id"], REPO);
+}
+
+// ---------- the queue ----------
+
+async fn start(w: &World, name: &str) -> Value {
+    let body = json!({ "repo_id": format!("org/{name}"), "include": ["model.safetensors"] });
+    let (status, job) = w.call("POST", "/api/downloads", Some(body)).await;
+    assert_eq!(status, 200, "{job}");
+    job
+}
+
+/// Status by repo name.
+async fn statuses(w: &World) -> Vec<(String, String)> {
+    let jobs = w.get("/api/downloads").await;
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    jobs.as_array().unwrap().iter().rev().map(|j| (text(&j["name"])[5..].to_owned(), text(&j["status"]))).collect()
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+#[tokio::test]
+async fn downloads_beyond_the_limit_wait_in_order() {
+    let w = World::new().await; // two at a time
+    w.mood(Mood::StallAfter(10));
+    let mut ids = vec![];
+    for name in ["a", "b", "c", "d", "e"] {
+        ids.push(start(&w, name).await["id"].as_str().unwrap().to_owned());
+    }
+    let queued = [("a", "downloading"), ("b", "downloading"), ("c", "queued"), ("d", "queued"), ("e", "queued")];
+    assert_eq!(statuses(&w).await, pairs(&queued));
+    assert!(!w.models().join("org__c").exists(), "waiting changes nothing on disk");
+
+    // Cancelling one that waits, then freeing a slot: the oldest one left goes next.
+    for i in [2, 0] {
+        w.call("DELETE", &format!("/api/downloads/{}", ids[i]), None).await;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let expected =
+        [("a", "cancelled"), ("b", "downloading"), ("c", "cancelled"), ("d", "downloading"), ("e", "queued")];
+    while statuses(&w).await != pairs(&expected) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", statuses(&w).await);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn unfinished_downloads_continue_after_a_restart() {
+    let mut w = World::with(|c| c.max_parallel_downloads = 1).await;
+    start(&w, "old").await;
+    w.job_when("done", |j| j["status"] == "done").await;
+    w.mood(Mood::StallAfter(120_000));
+    start(&w, "running").await;
+    w.job_when("at 120000", |j| j["done_bytes"] == 120_000).await;
+    start(&w, "waiting").await;
+    w.stop().await;
+    assert_eq!(w.shelf().await["org__running"]["incomplete"], true);
+
+    w.mood(Mood::Normal);
+    w.requests();
+    w.start_again().await;
+    w.job_when("all done", |j| j["name"] == "org__waiting" && j["status"] == "done").await;
+    assert_eq!(statuses(&w).await, pairs(&[("old", "done"), ("running", "done"), ("waiting", "done")]));
+    let offsets: Vec<u64> = w.requests().iter().map(|r| r.1).collect();
+    assert_eq!(offsets, [120_000, 0], "the first one resumes, the second one starts");
+    assert_eq!(w.shelf().await["org__running"]["incomplete"], false);
+}
+
+#[tokio::test]
+async fn a_download_whose_folder_was_deleted_is_not_continued() {
+    let mut w = World::with(|c| c.max_parallel_downloads = 1).await;
+    w.mood(Mood::StallAfter(10));
+    start(&w, "gone").await;
+    w.job_when("started", |j| j["done_bytes"] == 10).await;
+    start(&w, "waiting").await;
+    w.stop().await;
+    fs::remove_dir_all(w.models().join("org__gone")).unwrap();
+    w.start_again().await;
+    assert_eq!(statuses(&w).await, pairs(&[("waiting", "downloading")]));
+}
+
+#[tokio::test]
+async fn an_unreadable_list_does_not_stop_the_server() {
+    let mut w = World::new().await;
+    w.stop().await;
+    fs::create_dir_all(w.tmp.path().join("config")).unwrap();
+    for content in ["not json", r#"[{"id": "x", "status": "downloading"}, 5]"#] {
+        fs::write(w.tmp.path().join("config/jobs.json"), content).unwrap();
+        w.start_again().await;
+        assert_eq!(w.get("/api/downloads").await, json!([]));
+    }
+}
+
+#[tokio::test]
+async fn network_trouble_is_retried_later() {
+    let w = World::with(|c| c.retry_delay = std::time::Duration::from_millis(20)).await;
+    w.mood(Mood::DropAfter(0));
+    w.download(json!(["model.safetensors"])).await;
+    let job = w.job_when("retrying", |j| j["status"] == "retrying").await;
+    assert!(job["error"].as_str().unwrap().contains("connection") && job["retry_at"].is_string(), "{job}");
+    w.mood(Mood::Normal);
+    let job = w.finished().await;
+    assert_eq!((&job["status"], &job["error"]), (&json!("done"), &json!(null)));
+}
+
+#[tokio::test]
+async fn the_disk_reserve_is_kept() {
+    let w = World::with(|c| c.min_free_bytes = 1 << 60).await;
+    let (status, body) = w.call("POST", "/api/downloads", Some(json!({ "repo_id": REPO }))).await;
+    assert_eq!(status, 507);
+    assert!(body["detail"].as_str().unwrap().starts_with("Not enough space: this needs 390.6 KB"), "{body}");
+    assert!(!w.model().exists());
+    assert_eq!(w.get("/api/library").await["disk"]["reserve"], json!(1u64 << 60));
+}
+
+#[tokio::test]
+async fn repos_that_would_share_a_folder_are_kept_apart() {
+    let w = World::new().await;
+    fs::create_dir_all(w.model()).unwrap();
+    fs::write(w.model().join(".hoard.json"), r#"{ "repo_id": "org__model/x", "sha": "1" }"#).unwrap();
+    let (status, body) = w.call("POST", "/api/downloads", Some(json!({ "repo_id": REPO }))).await;
+    assert_eq!(status, 409);
+    assert!(body["detail"].as_str().unwrap().contains("org__model/x"));
 }

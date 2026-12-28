@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -58,7 +59,7 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
     if fake.mood == Mood::Down {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if format!("{org}/{name}") != REPO {
+    if org != "org" {
         return StatusCode::UNAUTHORIZED.into_response(); // like the real one
     }
     let files: Vec<_> = fake
@@ -73,8 +74,9 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
             file
         })
         .collect();
-    let info = json!({ "id": REPO, "sha": fake.sha, "gated": fake.mood == Mood::Gated, "siblings": files,
-        "cardData": { "license": ["mit", "other"] }, "pipeline_tag": "text-generation", "likes": 5 });
+    let info = json!({ "id": format!("{org}/{name}"), "sha": fake.sha, "gated": fake.mood == Mood::Gated, "siblings": files,
+        "cardData": { "license": ["mit", "other"] }, "pipeline_tag": "text-generation", "likes": 5,
+        "securityRepoStatus": { "scansDone": true, "filesWithIssues": [{ "path": "a.bin", "level": "unsafe" }] } });
     Json(info).into_response()
 }
 
@@ -170,7 +172,9 @@ pub const GOOD_TOKEN: &str = "hf_goodgoodgoodgoodgood";
 async fn serve(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+    });
     url
 }
 
@@ -179,6 +183,8 @@ pub struct World {
     pub url: String,
     pub client: reqwest::Client,
     pub tmp: TempDir,
+    config: Config,
+    app: Arc<App>,
 }
 
 /// Deterministic data that differs per seed.
@@ -220,12 +226,28 @@ impl World {
             env_token: None,
             hf_endpoint: serve(hub).await,
             allowed_hosts: vec![],
+            trusted_proxies: vec![],
+            max_parallel_downloads: 2,
+            min_free_bytes: 0,
             retry_delay: Duration::from_millis(5),
         };
         adjust(&mut config);
         std::fs::create_dir_all(&config.models_dir).unwrap();
-        let url = serve(routes::router(App::new(config))).await;
-        Self { fake, url, client: reqwest::Client::new(), tmp }
+        let app = App::new(config.clone());
+        let url = serve(routes::router(app.clone())).await;
+        Self { fake, url, client: reqwest::Client::new(), tmp, config, app }
+    }
+
+    /// Like `docker stop`.
+    pub async fn stop(&self) {
+        self.app.jobs.shut_down().await;
+    }
+
+    /// Like `docker start` after a stop.
+    pub async fn start_again(&mut self) {
+        self.app = App::new(self.config.clone());
+        self.app.jobs.restore().await;
+        self.url = serve(routes::router(self.app.clone())).await;
     }
 
     pub fn mood(&self, mood: Mood) {
@@ -294,11 +316,11 @@ impl World {
     }
 
     pub async fn finished(&self) -> Value {
-        self.job_when("finished", |j| j["status"] != "downloading").await
+        self.job_when("finished", |j| ["done", "error", "cancelled"].contains(&j["status"].as_str().unwrap())).await
     }
 
     pub async fn shelf(&self) -> HashMap<String, Value> {
-        let library = self.get("/api/library").await;
+        let library = self.get("/api/library?refresh=true").await;
         let models = library["models"].as_array().unwrap();
         models.iter().map(|m| (m["name"].as_str().unwrap().to_owned(), m.clone())).collect()
     }

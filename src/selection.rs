@@ -16,7 +16,7 @@ pub fn merge(old: Option<&[String]>, new: Option<&[String]>) -> Option<Vec<Strin
 
 /// Python's `fnmatch`, which existing `.hoard.json` files were written for: `*` (also matches "/"),
 /// `?`, `[abc]`, `[a-z]` and `[!abc]`. A trailing "/" selects the whole folder.
-fn glob(pattern: &str, text: &str) -> bool {
+pub fn glob(pattern: &str, text: &str) -> bool {
     let mut pattern: Vec<char> = pattern.chars().collect();
     if pattern.last() == Some(&'/') {
         pattern.push('*');

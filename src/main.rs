@@ -1,5 +1,5 @@
 use std::{
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     net::{SocketAddr, TcpStream},
     process::ExitCode,
     time::Duration,
@@ -10,11 +10,12 @@ use tokio::signal::unix::{SignalKind, signal};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let config = Config::from_env();
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        return if healthy(&config.listen) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if healthy(&Config::from_env().listen) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    tracing_subscriber::fmt().with_target(false).init();
+    // Colors only where someone can see them, not in `docker logs`.
+    tracing_subscriber::fmt().with_target(false).with_ansi(std::io::stdout().is_terminal()).init();
+    let config = Config::from_env();
 
     let listener = match tokio::net::TcpListener::bind(&config.listen).await {
         Ok(listener) => listener,
@@ -23,26 +24,26 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(
-        "Hoard {} on {}, models in {}",
-        env!("CARGO_PKG_VERSION"),
-        config.listen,
-        config.models_dir.display()
-    );
+    tracing::info!("Hoard {} on {}", env!("CARGO_PKG_VERSION"), config.listen);
     if config.app_password.is_none() {
-        tracing::warn!("APP_PASSWORD isn't set: anyone on this network can use Hoard");
+        tracing::warn!("APP_PASSWORD is not set: anyone who can reach this server can use Hoard.");
     }
 
     let app = App::new(config);
-    let server = axum::serve(listener, routes::router(app.clone()));
+    for problem in app.shelf.setup_problems() {
+        tracing::error!("{problem}");
+    }
+    app.jobs.restore().await;
+
+    let service = routes::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::select! {
-        result = server => if let Err(err) = result {
+        result = async { axum::serve(listener, service).await } => if let Err(err) = result {
             tracing::error!("{err}");
             return ExitCode::FAILURE;
         },
         () = stop_signal() => {
-            tracing::info!("stopping");
             app.jobs.shut_down().await;
+            tracing::info!("Stopped cleanly. Unfinished downloads continue after the next start.");
         }
     }
     ExitCode::SUCCESS

@@ -1,7 +1,7 @@
 //! The HTTP API (see docs/API.md) and the web UI. Routes stay thin: they check input and
-//! call `hub`, `storage` or `jobs`.
+//! call `hub`, `storage`, `jobs` or `verify`.
 
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -21,24 +21,26 @@ use serde_json::{Value, json};
 use crate::{
     App,
     checksum::hex,
+    claims::Use,
     error::{Error, Result, blocking},
     guard,
     hub::{self, Search, SearchResult, TokenOwner},
-    jobs::JobView,
+    jobs::{self, JobView},
     storage::{self, FileEntry, Meta},
+    verify::{self, CheckView},
 };
 
 type S = State<Arc<App>>;
 
 pub fn router(app: Arc<App>) -> Router {
-    let config = app.config.clone();
+    let guarded = app.clone();
     Router::new()
         .route("/", get(|headers: HeaderMap| async move { asset("index.html", &headers) }))
         .route(
             "/static/{*path}",
             get(|Path(path): Path<String>, headers: HeaderMap| async move { asset(&path, &headers) }),
         )
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { ok() }))
         .route("/api/search", get(search))
         .route("/api/repo", get(repo))
         .route("/api/downloads", get(list_downloads).post(start_download))
@@ -49,10 +51,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/library/{name}/files", get(model_files))
         .route("/api/library/{name}/check", get(check_update))
         .route("/api/library/{name}/update", post(update_model))
+        .route("/api/library/{name}/verify", get(check_status).post(check_files))
+        .route("/api/library/{name}/repair", post(repair))
         .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
         .fallback(|_: Request| async { Error::not_found("Not found") })
         .with_state(app)
-        .layer(middleware::from_fn_with_state(config, guard::guard))
+        .layer(middleware::from_fn_with_state(guarded, guard::guard))
 }
 
 fn ok() -> Json<Value> {
@@ -121,8 +125,12 @@ async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) 
     let Query(params) = params?;
     let info = app.hub.model_info(params.repo_id.trim(), or_main(&params.revision)).await?;
     let dir = app.config.models_dir.join(storage::folder_for(&info.id));
-    let in_library = blocking(move || Ok(storage::read_meta(&dir).is_some())).await?;
-    let files: Vec<_> = info.files.iter().map(|f| json!({ "path": f.path, "size": f.size })).collect();
+    let in_library = blocking(move || Ok(storage::read_meta(&dir).is_some_and(|m| !m.incomplete))).await?;
+    let files: Vec<_> = info
+        .files
+        .iter()
+        .map(|f| json!({ "path": f.path, "size": f.size, "pickle": storage::is_pickle(&f.path) }))
+        .collect();
     Ok(Json(json!({
         "id": info.id,
         "sha": info.sha,
@@ -134,6 +142,7 @@ async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) 
         "likes": info.likes,
         "files": files,
         "in_library": in_library,
+        "security": info.security,
     })))
 }
 
@@ -150,7 +159,14 @@ struct DownloadRequest {
 async fn start_download(State(app): S, body: Result<Json<DownloadRequest>, JsonRejection>) -> Result<Json<JobView>> {
     let Json(request) = body?;
     let revision = or_main(request.revision.as_deref().unwrap_or("")).to_owned();
-    Ok(Json(app.jobs.start(request.repo_id.trim(), &revision, request.include).await?))
+    let request = jobs::Request {
+        repo_id: request.repo_id.trim(),
+        revision: &revision,
+        include: request.include,
+        pin: None,
+        again: Vec::new(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
 }
 
 async fn list_downloads(State(app): S) -> Json<Vec<JobView>> {
@@ -169,20 +185,35 @@ async fn clear_downloads(State(app): S) -> Json<Value> {
 
 // ---------- library ----------
 
-async fn library(State(app): S) -> Result<Json<Value>> {
+#[derive(Deserialize)]
+struct LibraryParams {
+    /// Scan every folder again instead of using remembered summaries.
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn library(State(app): S, params: Result<Query<LibraryParams>, QueryRejection>) -> Result<Json<Value>> {
+    let Query(LibraryParams { refresh }) = params?;
     blocking(move || {
-        let models_dir = &app.config.models_dir;
-        let models: Vec<_> = storage::model_folders(models_dir)?
+        if refresh {
+            app.shelf.forget_all();
+        }
+        let models: Vec<_> = app
+            .shelf
+            .folders()
             .iter()
             .map(|dir| {
                 let name = dir.file_name().unwrap_or_default().to_string_lossy();
-                storage::summarize(dir, app.jobs.is_downloading(&name))
+                let mut model = app.shelf.summary(dir);
+                model.insert("downloading".into(), app.claims.holds(&name, Use::Download).into());
+                model
             })
             .collect();
         Ok(Json(json!({
-            "models_dir": models_dir.to_string_lossy(),
+            "models_dir": app.config.models_dir.to_string_lossy(),
             "models": models,
-            "disk": storage::disk_usage(models_dir)?,
+            "disk": app.shelf.disk()?,
+            "problems": app.shelf.setup_problems(),
         })))
     })
     .await
@@ -219,12 +250,59 @@ async fn check_update(State(app): S, Path(name): Path<String>) -> Result<Json<Va
 /// Fetch the newest revision, or the missing files of an unfinished model.
 async fn update_model(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
     let meta = managed_meta(&app, name).await?;
-    Ok(Json(app.jobs.start(&meta.repo_id, or_main(&meta.revision), meta.include).await?))
+    let request = jobs::Request {
+        repo_id: &meta.repo_id,
+        revision: or_main(&meta.revision),
+        include: meta.include,
+        pin: None,
+        again: Vec::new(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
+}
+
+async fn check_files(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
+    let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+    let claim = app.claims.claim(&name, Use::Check)?;
+    let meta = managed_meta(&app, name.clone()).await?;
+    if meta.incomplete {
+        return Err(Error::conflict("Finish the download before checking the files"));
+    }
+    Ok(Json(app.checks.start(&name, dir, meta, claim)))
+}
+
+async fn check_status(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
+    let status = app.checks.status(&name);
+    Ok(Json(status.ok_or_else(|| Error::not_found("This model hasn't been checked yet"))?))
+}
+
+/// Download the files the last check found damaged or missing again, from the same commit.
+async fn repair(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
+    let meta = managed_meta(&app, name.clone()).await?;
+    let check = app.checks.status(&name).filter(|c| c.status == verify::Status::Done && !c.problems.is_empty());
+    let check = check.ok_or_else(|| Error::bad_request("Check the files first; there's nothing to repair"))?;
+    let request = jobs::Request {
+        repo_id: &meta.repo_id,
+        revision: or_main(&meta.revision),
+        include: meta.include,
+        pin: meta.sha.as_deref(),
+        again: check.problems.into_iter().map(|p| p.path).collect(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
 }
 
 async fn delete_model(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
-    app.jobs.delete(&name).await?;
-    Ok(ok())
+    let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+    let claim = app.claims.claim(&name, Use::Delete)?;
+    blocking(move || {
+        let _claim = claim;
+        // For a symlink, remove only the link: what it points to isn't inside the models folder.
+        let result = if dir.is_symlink() { fs::remove_file(&dir) } else { fs::remove_dir_all(&dir) };
+        app.shelf.forget(&name);
+        app.checks.forget(&name);
+        result.map_err(|e| Error::io("delete", &dir, e))?;
+        Ok(ok())
+    })
+    .await
 }
 
 // ---------- settings ----------

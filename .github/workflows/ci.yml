@@ -1,8 +1,10 @@
 name: CI
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:   # the release workflow runs these checks before publishing
 
 permissions:
   contents: read
@@ -13,17 +15,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Check the JavaScript parses
+        run: find ui/js -name '*.js' -print0 | xargs -0 -n1 node --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit dependencies for known vulnerabilities
+        run: cargo audit
 
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t hoard .
-      - name: The image starts and is healthy
+      - name: Build the image
+        run: docker build -t hoard .
+      - name: Start it like docker-compose.yml does and wait for the health check
         run: |
-          docker run -d --name hoard --user 1000:1000 --tmpfs /models:uid=1000 --tmpfs /config:uid=1000 hoard
-          sleep 2
-          docker exec hoard /hoard healthcheck
+          docker run -d --name hoard --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true -e APP_PASSWORD=ci hoard
+          for _ in $(seq 40); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' hoard)" = healthy ] && exit 0
+            sleep 1
+          done
+          docker logs hoard; exit 1
+      - name: Stop it cleanly within Docker's grace period
+        run: |
+          docker stop -t 10 hoard
+          docker logs hoard 2>&1 | grep -q "Stopped cleanly" || { docker logs hoard; exit 1; }
