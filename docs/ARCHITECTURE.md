@@ -27,35 +27,36 @@ src/
 ├── storage.rs     the models folder: names, .hoard.json, sizes, disk space
 └── error.rs       one error type: a status code and a message
 tests/api/         the whole server, tested against a fake Hugging Face
-ui/
+ui/                Svelte 5 + TypeScript, built by Vite into ui/dist
 ├── index.html     page skeleton, pencil SVG filters
-├── icons.svg      hand-drawn icon sprite
-├── css/           theme (colors, fonts) · base (pencil outline) · components · views
-└── js/
-    ├── main.js    entry point: theme, tabs, shortcuts, polling
-    ├── theme-init.js  sets the theme before first paint (a file, since the CSP forbids inline scripts)
-    ├── state.js   shared state and a tiny on()/emit() event bus
-    ├── lib/       no DOM: html`` templates, API client, formatting, file-selection rules
-    ├── ui/        modal, drawer, toasts, warning banner, shared components
-    └── views/     library, browse, model panel, downloads, settings
+├── public/        files served as they are: icons, favicon, theme-init.js (sets the theme before first paint)
+├── src/
+│   ├── App.svelte     top bar, tabs, the "/" shortcut
+│   ├── css/           theme (colors, fonts) · base (pencil outline) · components · views
+│   ├── lib/           no DOM: API client and types, formatting, speed, file-selection rules
+│   ├── state/         what's shared: ui (tab, theme, dialogs, toasts), library, downloads, token
+│   ├── components/    small reusable pieces, and the overlays
+│   └── views/         library, browse, model panel, downloads, settings
+└── e2e/           browser tests: the real server against a fake Hugging Face
 ```
 
 Routes stay thin: they check input and call `hub`, `storage`, `jobs` or `verify`.
 
-**CI** (`.github/workflows/ci.yml`) runs on every push and pull request: formatting, clippy, the tests, a syntax check of the JavaScript, a vulnerability audit of the locked dependencies, and a start and stop of the hardened container. **Releases** (`release.yml`) run on a `v*` tag: the same checks, then a multi-arch image pushed to GHCR with provenance and an SBOM, and a GitHub release from `CHANGELOG.md`. See [Contributing](../CONTRIBUTING.md#releasing-maintainers).
+**CI** (`.github/workflows/ci.yml`) runs on every push and pull request: formatting, clippy, type checks, the server, UI and browser tests, a vulnerability audit of the locked dependencies, and a start and stop of the hardened container. **Releases** (`release.yml`) run on a `v*` tag: the same checks, then a multi-arch image pushed to GHCR with provenance and an SBOM, and a GitHub release from `CHANGELOG.md`. See [Contributing](../CONTRIBUTING.md#releasing-maintainers).
 
 ## Run it locally
 
-Install [Rust](https://rustup.rs/) and a C compiler.
+Install [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24.
 
 ```bash
+(cd ui && npm ci && npm run build)
 mkdir -p models config
 MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config LISTEN=127.0.0.1:8080 cargo run
 ```
 
-There's no frontend build. Debug builds read `ui/` from disk, so edit a file and reload the page; release builds have it inside the binary.
+To work on the UI, leave that running and start `npm run dev` in `ui/`. It serves the page at <http://localhost:5173/static/>, passes API calls on to the server, and shows changes as you save. Release builds have `ui/dist` inside the binary; debug builds read it from disk.
 
-Before you commit: `cargo fmt`, `cargo clippy --all-targets` and `cargo test`. The tests need no internet. `HF_ENDPOINT` points Hoard at another server that speaks the Hugging Face API.
+[Contributing](../CONTRIBUTING.md#before-you-open-a-pull-request) lists the checks to run. The tests need no internet. `HF_ENDPOINT` points Hoard at another server that speaks the Hugging Face API.
 
 ## The models folder
 
@@ -130,11 +131,11 @@ A token saved from the UI is checked for format, then with Hugging Face (`whoami
 
 `guard.rs` does this on every request, in order:
 
-1. **Security headers:** a Content Security Policy that allows scripts, styles, fonts and requests only from Hoard itself (inline styles are allowed for computed widths and colors; inline scripts are not), `frame-ancestors 'none'` against clickjacking, `nosniff`, and `no-referrer`.
+1. **Security headers:** a Content Security Policy that allows scripts, styles, fonts and requests only from Hoard itself and nothing inline, `frame-ancestors 'none'` against clickjacking, `nosniff`, and `no-referrer`.
 2. **Host check:** the `Host` header must be an IP address, `localhost`, a single-word name, a local suffix (`.local`, `.lan`, `.home.arpa`, `.internal`…), or match `ALLOWED_HOSTS`. Otherwise the answer is `421`. This blocks DNS rebinding, where a website points its own domain at your server to reach Hoard from inside your browser.
 3. **Password:** with `APP_PASSWORD` set, every request except `/healthz` needs HTTP Basic auth. The comparison takes the same time whether the password is right or wrong. After 10 wrong passwords in 15 minutes, that address gets `429` until the window passes. Behind a reverse proxy every request comes from the proxy's address, so list the proxy in `TRUSTED_PROXIES`: for requests from it, the address is the last `X-Forwarded-For` entry that isn't a trusted proxy. Headers from anyone else are ignored, so they can't dodge the lockout with made-up addresses.
 4. **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers.
-5. **Cache headers:** `no-cache` for the UI, `no-store` for API responses.
+5. **Cache headers:** `no-store` for API responses. Built UI files have a hash in their name and are kept forever; the page itself is checked every time, so an update shows up at once.
 
 Folder names from URLs go through `storage::model_dir()`, and file paths from Hugging Face through `storage::is_safe_path()`, so nothing can reach outside `MODELS_DIR`.
 
@@ -153,12 +154,13 @@ If a folder isn't writable, Hoard still starts: it logs how to fix it and shows 
 
 ## Frontend
 
-Plain HTML, CSS and ES modules, with no framework and no bundler, and no inline scripts (the CSP forbids them). The server sends `Cache-Control: no-cache`, so after an update the browser never mixes old and new modules. Unchanged files come back as `304`s.
+Svelte 5 with runes, in TypeScript. Vite builds it to static files that go inside the binary, so Node.js is only needed for building. There's no server-side rendering: the page is empty without data anyway.
 
-- **Escaped templates.** Views build markup with `` html`…` `` from `lib/dom.js`, which escapes every value. Nested templates and arrays go in as-is, and `null`/`false` render nothing, so optional parts read `${cond && html`…`}`. Use `raw()` only for trusted markup like icons.
-- **Views stay separate.** They talk through events on `state.js` (`library:changed`, `downloads:changed`), and buttons switch tabs with `data-goto="browse"`.
-- **Logic apart from DOM.** Formatting and file-selection rules live in `lib/`.
-- **Data flow.** `GET /api/downloads` is polled every 1.5 s while the page is visible, and drives the badge, the list and library refreshes. Search waits 400 ms after typing and ignores responses that arrive out of order.
+- **State** lives in small classes in `state/*.svelte.ts`. Views read from them and call their methods; they don't talk to each other.
+- **Data flow.** `GET /api/downloads` is polled every 1.5 s while the page is visible, and drives the badge, the list and library refreshes. Search waits 400 ms after typing. Answers that arrive out of order are ignored.
+- **Tabs are hidden, not removed,** so searches, filters and open rows stay as they were.
+- **Overlays** (`components/Overlays.svelte`): while one is open the rest of the page is `inert`, so the keyboard stays inside. Focus goes back to where it was when it closes.
+- **Escaping:** Svelte escapes every value, and `{@html}` isn't used. Computed widths and colors use `style:` directives, which the Content Security Policy allows; `style` attributes are blocked.
 
 **The hand-drawn look:**
 

@@ -11,6 +11,7 @@ The first release with published images.
 - The server is now written in Rust instead of Python. The API, the folder layout and the look stay the same. It needs a fraction of the memory, and the image holds a single program.
 - Downloads continue from the exact byte after **Stop**, a restart or a lost connection. Before, a partly downloaded file started over.
 - Every file is verified against Hugging Face's checksum before it's put in place.
+- The web UI is now built with Svelte. It looks the same, works fully with a keyboard, and loads as one small cached bundle.
 
 ### Added
 

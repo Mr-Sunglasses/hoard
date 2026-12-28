@@ -42,14 +42,21 @@ async fn web_ui() {
     let again = w.client.get(&w.url).header("If-None-Match", etag).send().await.unwrap();
     assert_eq!(again.status(), 304);
 
-    for (path, kind) in [
-        ("js/main.js", "text/javascript; charset=utf-8"),
-        ("fonts/Caveat-700.woff2", "font/woff2"),
-        ("icons.svg", "image/svg+xml"),
+    let html = w.client.get(&w.url).send().await.unwrap().text().await.unwrap();
+    let built = |extension: &str| {
+        let end =
+            html.find(&format!(".{extension}\"")).expect("run `npm ci && npm run build` in ui/") + extension.len() + 1;
+        html[..end].rsplit('"').next().unwrap().to_owned()
+    };
+    let forever = "public, max-age=31536000, immutable";
+    for (path, kind, cache) in [
+        (built("js").as_str(), "text/javascript; charset=utf-8", "no-cache"), // theme-init.js comes first
+        (built("css").as_str(), "text/css; charset=utf-8", forever),
+        ("/static/icons.svg", "image/svg+xml", "no-cache"),
     ] {
-        let file = w.client.get(format!("{}/static/{path}", w.url)).send().await.unwrap();
-        assert_eq!(file.headers()["content-type"], kind);
-        assert_eq!(file.headers()["cache-control"], "no-cache");
+        let file = w.client.get(format!("{}{path}", w.url)).send().await.unwrap();
+        assert_eq!((file.status().as_u16(), &file.headers()["content-type"]), (200, &kind.parse().unwrap()), "{path}");
+        assert_eq!(file.headers()["cache-control"], cache, "{path}");
     }
     assert_eq!(w.call("GET", "/static/../Cargo.toml", None).await.0, 404);
 }

@@ -10,15 +10,16 @@ For a bigger change, please open an issue first to talk it through, so your time
 
 ## Setting up
 
-You need [Rust](https://rustup.rs/), a C compiler and, to check the JavaScript, Node.js.
+You need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24.
 
 ```bash
 git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+(cd ui && npm ci && npm run build)
 mkdir -p models config
 MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config LISTEN=127.0.0.1:8080 cargo run
 ```
 
-Open <http://localhost:8080>. For the UI, edit a file under `ui/` and reload the page: debug builds read it from disk, release builds have it inside the binary.
+Open <http://localhost:8080>. To work on the UI, leave that running, start `npm run dev` in `ui/` and open <http://localhost:5173/static/>: changes show up as you save.
 
 [How it works](docs/ARCHITECTURE.md) explains the code layout and design.
 
@@ -29,24 +30,30 @@ Run what CI runs:
 ```bash
 cargo fmt --check                                              # format
 cargo clippy --all-targets -- -D warnings                      # lint
-cargo test                                                     # tests
-find ui/js -name '*.js' -print0 | xargs -0 -n1 node --check    # JavaScript parses
+cargo test                                                     # server tests (build the UI first)
 docker build -t hoard .                                        # the image builds
+
+cd ui
+npm run check                                                  # types
+npm test                                                       # unit tests
+npm run build && cargo build && npm run e2e                    # browser tests
 ```
+
+The browser tests need Chromium once: `npx playwright install chromium`.
 
 And check that:
 
-- New behaviour has a test. Tests never touch the internet: they talk to the fake Hugging Face in `tests/api/common.rs`, which can stall, drop connections, corrupt data and go down.
+- New behaviour has a test. Tests never touch the internet: they talk to the fake Hugging Face in `tests/api/common.rs`, which can stall, drop connections, corrupt data and go down. The browser tests in `ui/e2e/` run the real server against a smaller one.
 - Docs match: the README for anything a user sees, `docs/API.md` for API changes, `docs/ARCHITECTURE.md` for design changes, and an entry under **Unreleased** in `CHANGELOG.md`.
 - A new setting is in `src/config.rs`, `.env.example`, `docker-compose.yml` and the settings tables in the README and `docs/DEPLOYMENT.md`.
 
 ## Style
 
 - **Plain words.** UI text, errors and docs are written for someone running a NAS, not a developer: short sentences, say what happened and what to do about it.
-- **Few moving parts.** No database, no frontend framework, no bundler. A new dependency needs a good reason.
+- **Few moving parts.** No database, and one program to run. A new dependency needs a good reason.
 - **Rust:** comments that explain *why*, and modules that match the code map in `docs/ARCHITECTURE.md`. Routes stay thin and call `hub`, `storage`, `jobs` or `verify`. File system work goes through `blocking()`.
-- **JavaScript:** ES modules, and every bit of HTML built with the `html` template tag from `lib/dom.js`, which escapes values. Never put API data in `raw()`.
-- **Security:** keep the Content Security Policy strict (no inline scripts, nothing from other origins), and send every path through `storage::model_dir()` or `storage::is_safe_path()`.
+- **UI:** Svelte 5 with runes, in TypeScript. Never use `{@html}` with data from the API. Use real buttons and labels, so everything works with a keyboard.
+- **Security:** keep the Content Security Policy strict (nothing inline, nothing from other origins). In Svelte, write `style:width={…}` rather than a `style` attribute, and send every path through `storage::model_dir()` or `storage::is_safe_path()`.
 
 ## Releasing (maintainers)
 

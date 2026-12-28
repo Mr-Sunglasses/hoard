@@ -212,10 +212,11 @@ To check a restored model, open it in the library and click **Check files**: eve
 
 ## Running without Docker
 
-Hoard is a single program, so it also runs under systemd or on a desktop. To build it you need [Rust](https://rustup.rs/) and a C compiler.
+Hoard is a single program, so it also runs under systemd or on a desktop. To build it you need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24 (only for building; the program doesn't need it).
 
 ```bash
 git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+(cd ui && npm ci && npm run build)   # the web UI, which goes inside the program
 cargo build --release --locked
 MODELS_DIR=/srv/models CONFIG_DIR=$HOME/.config/hoard APP_PASSWORD=change-me ./target/release/hoard
 ```

@@ -6,3 +6,7 @@ config
 docs
 tests
 target
+ui/node_modules
+ui/dist
+ui/e2e
+ui/test-results

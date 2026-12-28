@@ -162,7 +162,7 @@ What Hoard does on its own:
 
 ## Credits
 
-Built with [Axum](https://github.com/tokio-rs/axum), [Tokio](https://tokio.rs/) and [reqwest](https://github.com/seanmonstar/reqwest). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`ui/fonts/`](ui/fonts)).
+Built with [Axum](https://github.com/tokio-rs/axum), [Tokio](https://tokio.rs/) and [reqwest](https://github.com/seanmonstar/reqwest), and a web UI in [Svelte](https://svelte.dev/). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`ui/public/font-licenses/`](ui/public/font-licenses)).
 
 Hoard isn't affiliated with Hugging Face. Each model's license is set by its authors and shown in the app. Check it before you use a model.
 
