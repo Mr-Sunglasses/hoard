@@ -11,16 +11,19 @@ import { loadToken, openSettings } from "./settings.js";
 
 const MAX_QUANT_CHIPS = 8;
 
+let latestPanel = 0;   // ignore a file list that arrives after another model was opened
+
 export async function openModelPanel(repoId) {
+  const panelId = ++latestPanel;
   const drawer = openDrawer(html`${header(repoId)}<div class="panel-body">${loading("reading the file list")}</div>`);
   try {
     const [repo] = await Promise.all([
       api.get(withQuery("/api/repo", { repo_id: repoId })),
       state.token ? null : loadToken(),
     ]);
-    if (isDrawerOpen()) new FilePicker(drawer, repo).render();
+    if (panelId === latestPanel && isDrawerOpen()) new FilePicker(drawer, repo).render();
   } catch (error) {
-    render($(".panel-body", drawer), errorBox(error));
+    if (panelId === latestPanel) render($(".panel-body", drawer), errorBox(error));
   }
 }
 
@@ -104,7 +107,7 @@ class FilePicker {
           <b>Gated model.</b> Accept its terms on
           <a href="https://huggingface.co/${repo.id}" target="_blank" rel="noopener">its Hugging Face page</a> first.
           ${hasToken
-            ? html`Your token (${token.user}) will be used.`
+            ? html`Your token${token.user && ` (${token.user})`} will be used.`
             : html`You also need a Hugging Face token.<br><button class="btn sm" data-open-settings>${icon("key")}Add token</button>`}
         </div></div>`}
 

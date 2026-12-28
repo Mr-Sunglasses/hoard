@@ -16,5 +16,8 @@ services:
       - HF_TOKEN=${HF_TOKEN:-}
       # Optional: set a password to protect the web UI (any username works).
       - APP_PASSWORD=${APP_PASSWORD:-}
+      # Only needed without a password, when you open Hoard under a public domain name
+      # (comma-separated). IP addresses and local names like nas or nas.local always work.
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
     # Run as your NAS user so the downloaded files are owned by you, not root.
     user: "${PUID:-1000}:${PGID:-1000}"

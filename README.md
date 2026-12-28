@@ -9,6 +9,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 - **Pick only the files you need.** A GGUF repo can hold 40 GB of quantizations when you want one 2 GB file. Hoard preselects a sensible one (Q4_K_M) and shows the total before you download.
 - **Keep track of it all.** Size, format, license and revision of every model, update checks, and free disk space.
 - **Use it from any device.** It's a web page, so it works from a phone, with no SSH needed.
+- **Safe to interrupt.** Downloads resume from the exact byte after a stop, a crash or a lost connection, and every file is checked against Hugging Face's checksum before it lands on your shelf.
 - **Plain files.** Normal folders with the repo's own file names, not a hash-named cache.
 
 <p>
@@ -41,9 +42,10 @@ Open `http://<server-ip>:8080`. With `APP_PASSWORD` set, log in with any usernam
 | `PUID` / `PGID` | `1000` | The user the container runs as, so files belong to you, not root. |
 | `/models` volume | `/srv/models` | Where models are saved. Can be a share or an external drive. |
 | `/config` volume | `./config` | The token saved from the UI. Keep it out of any shared folder. |
+| `ALLOWED_HOSTS` | empty | Only needed without a password: public domain names you open Hoard under, comma-separated. IP addresses and local names (`nas`, `nas.local`) always work. |
 | Port | `8080` | Change the left side in `docker-compose.yml` (e.g. `"9000:8080"`). |
 
-The first three go in `.env`; the volumes and port are in `docker-compose.yml`.
+The settings in capitals go in `.env`; the volumes and port are in `docker-compose.yml`.
 
 ## Using Hoard
 
@@ -51,9 +53,9 @@ The first three go in `.env`; the volumes and port are in `docker-compose.yml`.
 
 **Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk.
 
-**Download.** The Downloads tab shows progress, speed and time left. **Stop** keeps the partial files, and **Resume** continues from there. Progress moves in steps because data is written in chunks.
+**Download.** The Downloads tab shows progress, speed and time left. **Stop** keeps what's there, and **Resume** continues from the same byte. Broken connections are retried by themselves.
 
-**Library.** Click a row to see its files. ↻ checks for a newer revision, and **Update** fetches it with the same file selection. Folders you copy in by hand show up too, tagged *added by hand*.
+**Library.** Click a row to see its files. ↻ checks for a newer revision, and **Update** fetches it with the same file selection. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button that works after a restart too. Folders you copy in by hand show up as well, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
 
 **Gated models** (Llama, Gemma…) need a token:
 
@@ -71,8 +73,7 @@ Each repo gets one folder named `<org>__<model>`:
 /srv/models/
 ├── bartowski__Llama-3.2-3B-Instruct-GGUF/
 │   ├── Llama-3.2-3B-Instruct-Q4_K_M.gguf
-│   ├── .hoard.json      ← Hoard's notes: repo, commit, file selection
-│   └── .cache/          ← resume data
+│   └── .hoard.json      ← Hoard's notes: repo, commit, file selection, checksums
 └── HuggingFaceTB__SmolLM2-135M-Instruct/
     ├── config.json
     └── model.safetensors
@@ -114,6 +115,7 @@ Set `APP_PASSWORD`, especially once you save a token. **Don't expose port 8080 t
 | *"This model is gated"* | Accept the terms on Hugging Face and add a token. Some models need manual approval first. |
 | *"Model not found"* | Check the spelling. For private repos, the token's account needs access. |
 | Token settings are read-only | `HF_TOKEN` is set in `.env`. Remove it and restart to manage the token in the UI. |
+| *"Hoard doesn't know this host name"* | You're using a public domain name without a password. Set `APP_PASSWORD`, or add the name to `ALLOWED_HOSTS`. |
 | A download failed | Hover the error for details, then **Resume**. |
 | The page looks broken after an update | Hard-refresh (Ctrl/Cmd + Shift + R). |
 
@@ -124,7 +126,7 @@ Set `APP_PASSWORD`, especially once you save a token. **Don't expose port 8080 t
 
 ## Credits
 
-Built on [FastAPI](https://fastapi.tiangolo.com/) and [`huggingface_hub`](https://github.com/huggingface/huggingface_hub). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`app/static/fonts/`](app/static/fonts)).
+Built with [Axum](https://github.com/tokio-rs/axum), [Tokio](https://tokio.rs/) and [reqwest](https://github.com/seanmonstar/reqwest). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`ui/fonts/`](ui/fonts)).
 
 Hoard isn't affiliated with Hugging Face. Each model's license is set by its authors and shown in the app. Check it before you use a model.
 

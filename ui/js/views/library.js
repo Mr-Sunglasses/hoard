@@ -119,7 +119,7 @@ function modelRow(model) {
             ${model.pipeline_tag && html`<span>${format.taskName(model.pipeline_tag)}</span>`}
             <span>${model.file_count} files</span>
             ${model.license && html`<span class="wide-only">${model.license}</span>`}
-            ${model.managed && html`<span class="wide-only" title="${model.downloaded_at}">saved ${format.ago(model.downloaded_at)}</span>`}
+            ${model.downloaded_at && html`<span class="wide-only" title="${model.downloaded_at}">saved ${format.ago(model.downloaded_at)}</span>`}
           </div>
         </div>
         <div class="row-side">
@@ -131,9 +131,13 @@ function modelRow(model) {
     </div>`;
 }
 
+const unfinished = (model) => !model.complete && !model.downloading;
+
 function statusTags(model, update) {
   return [
     model.downloading && html`<span class="tag hl">downloading…</span>`,
+    unfinished(model) && html`<span class="tag warn" title="The download didn't finish, so files are missing">unfinished</span>`,
+    !model.downloading && model.partial_bytes > 0 && html`<span class="tag" title="Kept so the download can continue">${format.bytes(model.partial_bytes)} part-downloaded</span>`,
     update?.checking && html`<span class="tag">checking…</span>`,
     update?.error && html`<span class="tag danger" title="${update.error}">check failed</span>`,
     update?.update_available && html`<span class="tag warn">update available!</span>`,
@@ -145,7 +149,9 @@ function statusTags(model, update) {
 
 function rowActions(model, update) {
   return html`
-    ${update?.update_available
+    ${unfinished(model)
+      ? html`<button class="btn sm primary" data-action="update">${icon("retry")}Resume</button>`
+      : update?.update_available
       ? html`<button class="btn sm primary" data-action="update">${icon("down")}Update</button>`
       : model.managed && html`<button class="btn sm ghost icon wide-only" data-action="check" title="Check for update">${icon("refresh")}</button>`}
     <a class="btn sm ghost icon wide-only" href="https://huggingface.co/${model.repo_id}" target="_blank" rel="noopener" title="Open on Hugging Face">${icon("ext")}</a>
@@ -202,7 +208,7 @@ async function updateModel(model, button) {
   button.disabled = true;
   await api.post(`${folderUrl(model.name)}/update`);
   delete state.updates[model.name];
-  toast(`Updating ${model.repo_id}`);
+  toast(`${unfinished(model) ? "Resuming" : "Updating"} ${model.repo_id}`);
   emit("downloads:changed");
   loadLibrary();
 }

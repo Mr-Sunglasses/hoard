@@ -1,58 +1,63 @@
 # How Hoard works
 
-Hoard is one Python process (FastAPI + Uvicorn) serving a static web UI. There's no database: the models folder is the state.
+Hoard is one Rust program (Axum + Tokio) with the web UI built in. There's no database: the models folder is the state.
 
 ```
-Browser ──JSON──▶ FastAPI ──▶ Hugging Face API
-                     │
-                     ├──▶ one process per download ──▶ snapshot_download ──▶ /models/<org>__<name>/
-                     └──▶ reads and writes ─────────────────────────────────▶ /models, /config/hf_token
+Browser ──JSON──▶ Hoard ──▶ Hugging Face API
+                    │
+                    ├──▶ downloads: 4 files at a time ──▶ /models/<org>__<name>/
+                    └──▶ reads and writes ─────────────▶ /models, /config/hf_token
 ```
 
 ## Code map
 
 ```
-app/
-├── main.py           assembles the app: middleware, routers, static files, error handler
-├── config.py         settings from environment variables
-├── hub.py            Hugging Face: which token to use, the API client, readable errors
-├── storage.py        the models folder: folder names, .hoard.json, sizes and formats
-├── jobs.py           download jobs: start, progress, stop (the only in-memory state)
-├── middleware.py     basic auth, CSRF guard, no-cache headers
-├── routes/           the HTTP API, one router per area: browse, downloads, library, settings
-└── static/
-    ├── index.html    page skeleton, pencil SVG filters, theme set before first paint
-    ├── icons.svg     hand-drawn icon sprite
-    ├── css/          theme (colors, fonts) · base (pencil outline) · components · views
-    └── js/
-        ├── main.js   entry point: theme, tabs, shortcuts, polling
-        ├── state.js  shared state and a tiny on()/emit() event bus
-        ├── lib/      no DOM: html`` templates, API client, formatting, file-selection rules
-        ├── ui/       modal, drawer, toasts, shared components
-        └── views/    library, browse, model panel, downloads, settings
+src/
+├── main.rs        starts the server, stops it cleanly, `hoard healthcheck`
+├── config.rs      settings from environment variables
+├── routes.rs      the HTTP API and the built-in UI files
+├── guard.rs       password, host check, CSRF guard, security headers
+├── hub.rs         Hugging Face: which token to use, the API client, readable errors
+├── jobs.rs        download jobs: start, progress, stop, and how they end
+├── download.rs    fetching one file: resume, retry, verify
+├── checksum.rs    SHA-256 and git blob ids
+├── selection.rs   which files a selection covers
+├── storage.rs     the models folder: names, .hoard.json, sizes and formats
+└── error.rs       one error type: a status code and a message
+tests/api/         the whole server, tested against a fake Hugging Face
+ui/
+├── index.html     page skeleton, pencil SVG filters, theme set before first paint
+├── icons.svg      hand-drawn icon sprite
+├── css/           theme (colors, fonts) · base (pencil outline) · components · views
+└── js/
+    ├── main.js    entry point: theme, tabs, shortcuts, polling
+    ├── state.js   shared state and a tiny on()/emit() event bus
+    ├── lib/       no DOM: html`` templates, API client, formatting, file-selection rules
+    ├── ui/        modal, drawer, toasts, shared components
+    └── views/     library, browse, model panel, downloads, settings
 ```
 
 Routes stay thin: they check input and call `hub`, `storage` or `jobs`.
 
 ## Run it locally
 
-Install [uv](https://docs.astral.sh/uv/); it fetches Python 3.12 for you.
+Install [Rust](https://rustup.rs/) and a C compiler.
 
 ```bash
-uv sync
 mkdir -p models config
-MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config HF_HOME=$PWD/models/.hf-home \
-  uv run uvicorn app.main:app --reload --port 8080
+MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config LISTEN=127.0.0.1:8080 cargo run
 ```
 
-There's no frontend build: edit a file under `app/static/` and reload the page. Use `uv add <package>` to add a dependency and `uv lock --upgrade` to update them all. The Docker image installs from `uv.lock`.
+There's no frontend build. Debug builds read `ui/` from disk, so edit a file and reload the page; release builds have it inside the binary.
+
+Before you commit: `cargo fmt`, `cargo clippy --all-targets` and `cargo test`. The tests need no internet. `HF_ENDPOINT` points Hoard at another server that speaks the Hugging Face API.
 
 ## The models folder
 
 Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus two extras:
 
-- `.hoard.json`: what Hoard downloaded. Written when a download finishes.
-- `.cache/huggingface/`: resume data, managed by `huggingface_hub`.
+- `.hoard.json`: what Hoard downloaded. Written when a download starts, and again when it ends.
+- `.cache/hoard/`: unfinished files. Removed when the download finishes.
 
 ```json
 {
@@ -64,35 +69,46 @@ Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus tw
   "pipeline_tag": "text-generation",
   "library_name": "transformers",
   "gated": false,
-  "downloaded_at": "2026-11-12T16:03:44+00:00"
+  "downloaded_at": "2026-11-12T16:03:44+00:00",
+  "complete": true,
+  "files": {
+    "model.safetensors": { "size": 269060552, "checksum": "sha256:5af571cb…" }
+  }
 }
 ```
 
 - `revision` is the branch you asked for; `sha` is the commit you have. Update checks compare the two.
 - `include` is the file selection (`null` means the whole repo). Downloading more files into a model merges them into it, so updates refresh everything.
+- `complete` is false until every selected file is in place. Files from before version 0.2 don't have it, and count as complete.
+- `files` holds the checksum of each file as it was verified: `sha256:` for large files, `git:` (a git blob id) for the rest.
 
 The library is a fresh scan of the folder on every request. Folders without `.hoard.json` are listed as *added by hand*. Hidden folders (like `.hf-home`, the Hugging Face cache) are skipped.
 
 ## Downloads
 
-1. `jobs.start()` fetches the repo's file list and current commit, and adds up the size of the selected files.
-2. A separate process runs `snapshot_download` pinned to that commit, so every file comes from the same revision even if the repo changes mid-download.
-3. A thread measures the folder about once a second. That's the progress.
-4. When the process exits, success writes `.hoard.json`; failure stores the error's first line on the job.
+1. `Jobs::start` fetches the repo's file list, sizes, checksums and current commit, checks that the selection fits on the disk, and marks the model as unfinished.
+2. Files are fetched from that exact commit, four at a time, so everything comes from the same revision even if the repo changes meanwhile. A file that's already there with the right checksum is skipped.
+3. Data goes to a `.part` file. If the connection breaks, the next request asks for the rest with a `Range` header, up to six times in a row without progress.
+4. A complete part is compared with its checksum, flushed to disk and renamed into place. Damaged data is thrown away and fetched once more.
+5. The job ends by updating `.hoard.json`. If nothing changed (stopped early, or a gated model), the model goes back to how it was.
 
-Each download gets its own process so **Stop** can simply terminate it. Partial files stay in `.cache/`, so starting again resumes. One job per repo at a time (a second gets `409`); different repos download in parallel with 4 file workers each.
+**Stop** cancels the job and keeps its parts. A part is named after the file's path and checksum, so it's picked up again after a restart, but never mixed with another version of the file. Its content is read back first, so the final checksum covers all of it.
+
+One download or delete per model at a time (a second gets `409`); different models download in parallel.
 
 ## Token
 
-`hub.get_token()` uses `HF_TOKEN` from the environment first, then `/config/hf_token` saved from the UI. Every Hugging Face call passes it explicitly. The download process gets it through a pipe, never on the command line.
+`Hub::token()` uses `HF_TOKEN` from the environment first, then `/config/hf_token` saved from the UI. It's only sent to Hugging Face, not to the CDN that file downloads are redirected to.
 
-A token saved from the UI is checked for format, then with Hugging Face (`whoami`), and rejected tokens are never stored. It's written to a `0600` temp file and renamed into place. The API only ever returns its last four characters, the account, and the token's name and role.
+A token saved from the UI is checked for format, then with Hugging Face (`whoami`), and rejected tokens are never stored. It's written to a `0600` temp file and renamed into place. The API only ever returns its last four characters, the account, and the token's name and role. Who a token belongs to is remembered for ten minutes, since Hugging Face limits how often it can be asked.
 
 ## Request protection
 
 - **Password:** with `APP_PASSWORD` set, every request needs HTTP Basic auth. The check takes the same time whether the password is right or wrong.
 - **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers.
-- **Paths:** folder names from URLs go through `storage.model_dir()`, which rejects anything that could leave `MODELS_DIR`.
+- **Host names:** without a password, Hoard only answers to IP addresses, local names and `ALLOWED_HOSTS`. Otherwise a website could point its own domain at your server (DNS rebinding) and pass as Hoard.
+- **Framing:** other sites can't show Hoard in a frame.
+- **Paths:** folder names from URLs go through `storage::model_dir()`, which rejects anything that could leave the models folder. File names from repos are checked too.
 
 ## Frontend
 
@@ -112,7 +128,8 @@ Plain HTML, CSS and ES modules, with no framework and no bundler. The server sen
 
 ## Known limits
 
-- The job list lives in memory; after a restart, start a download again and it resumes from disk.
+- The job list lives in memory; after a restart, resume unfinished models from the library.
 - Files deleted from a repo upstream stay on disk after an update.
-- Downloading into an existing model can show a high percentage right away, because existing files count.
+- Downloads use plain HTTPS, not Hugging Face's Xet protocol.
+- An update replaces the old revision.
 - Search covers models only, not datasets or Spaces.
