@@ -14,7 +14,7 @@ The web UI uses this JSON API, and scripts can too.
 | `GET /api/library/{name}/files` | Files in one model |
 | `GET /api/library/{name}/check` | Is a newer revision available? |
 | `POST /api/library/{name}/update` | Download the newer revision, or finish an unfinished download |
-| `POST` · `GET /api/library/{name}/verify` | Check the files against Hugging Face's hashes |
+| `POST` · `GET /api/library/{name}/verify` | Check the files against Hugging Face's checksums |
 | `POST /api/library/{name}/repair` | Download the files the check found damaged again |
 | `DELETE /api/library/{name}` | Delete a model from disk |
 | `GET` · `PUT` · `DELETE /api/settings/token` | Hugging Face token |
@@ -25,7 +25,7 @@ The web UI uses this JSON API, and scripts can too.
 - With `APP_PASSWORD` set, use HTTP Basic auth (any username). Ten wrong passwords lock that address out for 15 minutes (`429`). Behind a reverse proxy, see `TRUSTED_PROXIES`.
 - The `Host` header must be an IP, a local name, or listed in `ALLOWED_HOSTS`, or the server answers `421`.
 - `POST`, `PUT` and `DELETE` need the header `X-Requested-With: hoard`, or the server answers `403`.
-- Errors look like `{"detail": "message"}`. Errors from Hugging Face keep their status code, such as `401` for a gated model or `404` for a missing one.
+- Errors look like `{"detail": "message"}`. Errors from Hugging Face keep their status code, such as `404` for a missing model. `503` means Hugging Face can't be reached.
 - `{name}` is the model's folder name, like `org__model`.
 
 ```bash
@@ -41,7 +41,7 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 ```json
 [{ "id": "Qwen/Qwen2.5-7B-Instruct", "downloads": 1234567, "likes": 890,
    "pipeline_tag": "text-generation", "library_name": "transformers",
-   "last_modified": "2026-09-01 10:00:00+00:00" }]
+   "last_modified": "2026-09-01T10:00:00.000Z" }]
 ```
 
 **`GET /api/repo?repo_id=org/name&revision=main`**
@@ -64,7 +64,7 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 { "repo_id": "org/name", "revision": "main", "include": ["config.json", "*.safetensors"] }
 ```
 
-`include` takes exact paths or `*` patterns. Leave it out for the whole repo. If the model is already on disk, the selection is merged with the saved one. Returns the new job. Errors: `400` if no files match, `409` if this repo is already downloading, its files are being checked, or its folder holds a different repo, `507` if it would leave less than `MIN_FREE_GB` free (counting other active downloads).
+`include` takes exact paths or patterns (`*`, `?`, `[a-z]`). Leave it out for the whole repo. If the model is already on disk, the selection is merged with the saved one, and the job covers all of it. Returns the new job. Errors: `400` if no files match, `409` if this repo is already downloading, its files are being checked, or its folder holds a different repo, `507` if it would leave less than `MIN_FREE_GB` free (counting other active downloads).
 
 **`GET /api/downloads`** lists jobs since the server started, newest first:
 
@@ -76,9 +76,9 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
    "started_at": "2026-11-12T16:03:39+00:00", "finished_at": null }]
 ```
 
-`status` is `queued`, `downloading`, `retrying`, `done`, `cancelled` or `error`. While `retrying`, `error` holds the reason and `retry_at` the time of the next try. `needed_bytes` is what wasn't on disk yet. The list survives restarts.
+`status` is `queued`, `downloading`, `retrying`, `done`, `cancelled` or `error`. While `retrying`, `error` holds the reason and `retry_at` the time of the next try. `needed_bytes` is what wasn't on disk yet. `done_bytes` includes what was, so a resumed download doesn't start at zero. The list survives restarts.
 
-**`DELETE /api/downloads/{id}`** stops or unqueues a download. Starting it again keeps every finished file. **`POST /api/downloads/clear`** removes every job that isn't running.
+**`DELETE /api/downloads/{id}`** stops or unqueues a download, and answers once it has stopped. Starting it again resumes. **`POST /api/downloads/clear`** removes every job that isn't running.
 
 ## Library
 
@@ -90,12 +90,12 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
   "problems": [],
   "models": [{ "name": "org__name", "repo_id": "org/name",
                "managed": true, "incomplete": false, "downloading": false, "pickle": false,
-               "size": 272629760, "file_count": 12, "formats": ["safetensors"],
-               "...": "plus every field from .hoard.json" }] }
+               "size": 272629760, "partial_bytes": 0, "file_count": 12, "formats": ["safetensors"],
+               "...": "plus every field from .hoard.json except files" }] }
 ```
 
 - `managed` is false for folders added by hand. Those have only the disk fields.
-- `incomplete` means the last download didn't finish. Call `update` to finish it.
+- `incomplete` means the last download didn't finish. Call `update` to finish it. `partial_bytes` is the space its partly downloaded files take.
 - `problems` lists setup errors, such as a folder the server can't write to.
 - Summaries are cached for 5 minutes to avoid waking sleeping disks; add `?refresh=true` to rescan now.
 
@@ -105,8 +105,8 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 - **`POST /api/library/{name}/verify`** starts a check in the background; poll **`GET`** for its progress:
   `{ "status": "running", "checked_bytes": 1048576, "total_bytes": 723675601, "file_count": 2, "problems": [], "error": null }`.
   `status` goes `waiting` → `running` → `done` or `error`. Each problem is `{ "path": "...", "issue": "missing" | "wrong size" | "changed or corrupted" }`. Checks run one at a time. `POST` returns `409` while the model is downloading or already being checked; `GET` returns `404` until a check has run, and again after the model's files change.
-- **`POST /api/library/{name}/repair`**: deletes the files the last check flagged and downloads them again from the same commit. Nothing is deleted if the download is refused. Returns the job.
-- **`DELETE /api/library/{name}`**: `409` while the model is downloading, queued or being checked.
+- **`POST /api/library/{name}/repair`**: downloads the files the last check flagged again, from the same commit. The old ones stay until their replacements are verified. Returns the job.
+- **`DELETE /api/library/{name}`**: `409` while the model is downloading, queued or being checked. For a symlink, only the link is removed.
 
 `check`, `update`, `verify` and `repair` return `400` for folders added by hand.
 
@@ -125,5 +125,6 @@ No endpoint ever returns the token itself.
 - `source`: `"env"` (from `HF_TOKEN`), `"ui"` (saved in the UI) or `null`.
 - `ui_writable`: false when `HF_TOKEN` is set.
 - `protected`: whether `APP_PASSWORD` is set.
+- `valid`: `false` if Hugging Face rejected the token, `null` (with an `error` message) if it couldn't be asked.
 
-**`PUT`** with `{ "token": "hf_..." }` checks the token with Hugging Face, saves it, and returns the account details. **`DELETE`** removes it. Both return `409` when `HF_TOKEN` is set; `PUT` returns `400` for a bad token.
+**`PUT`** with `{ "token": "hf_..." }` checks the token with Hugging Face, saves it, and returns the account details. **`DELETE`** removes it. Both return `409` when `HF_TOKEN` is set; `PUT` returns `400` for a bad token and `503` if Hugging Face can't be reached.

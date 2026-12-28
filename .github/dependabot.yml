@@ -1,11 +1,11 @@
-# Weekly PRs for newer Python packages, base images and CI actions (security fixes come right away).
+# Weekly PRs for newer Rust crates, base images and CI actions (security fixes come right away).
 version: 2
 updates:
-  - package-ecosystem: uv
+  - package-ecosystem: cargo
     directory: /
     schedule: { interval: weekly }
     groups:
-      python: { patterns: ["*"] }
+      rust: { patterns: ["*"] }
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly }

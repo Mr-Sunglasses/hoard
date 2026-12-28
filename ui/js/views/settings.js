@@ -66,6 +66,12 @@ function tokenStatus(token) {
         <b>Hugging Face rejected the saved token</b> (${token.hint}). It may have been revoked; replace it below.
       </div></div>`;
   }
+  if (!token.valid) {
+    return html`
+      <div class="notice info sk thin">${icon("alert")}<div>
+        <b>Couldn't check the saved token</b> (${token.hint}). ${token.error}
+      </div></div>`;
+  }
   return html`
     <div class="token-status sk thin">
       ${avatar(token.user || "?")}

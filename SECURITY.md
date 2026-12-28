@@ -18,8 +18,9 @@ Hoard is built for a home network, used by you and people you trust. It defends 
 - **Injected content.** Data from Hugging Face is always escaped before it reaches the page, and a strict Content Security Policy blocks inline and outside scripts, framing and outside connections.
 - **Password guessing.** With `APP_PASSWORD` set, ten wrong passwords lock an address out for 15 minutes. Behind a reverse proxy, set `TRUSTED_PROXIES` so this applies per visitor.
 - **Path tricks.** Folder names from URLs and file paths from Hugging Face can't reach outside the models folder.
-- **Token leaks.** The Hugging Face token is stored owner-only and never sent back to the browser, and it reaches download processes through a pipe, not the command line.
-- **A compromised download process.** The container runs as your user, with a read-only filesystem, no Linux capabilities and no privilege escalation.
+- **Token leaks.** The Hugging Face token is stored owner-only and never sent back to the browser, and it's only sent to Hugging Face, not to the CDN that downloads are redirected to.
+- **Damaged or tampered downloads.** Every file is compared with the checksum Hugging Face publishes before it's put in place.
+- **A compromised server process.** The container runs as your user, with a read-only filesystem, no Linux capabilities, no privilege escalation, and nothing inside but Hoard: no shell, no packages.
 
 ## What it doesn't
 
@@ -29,4 +30,4 @@ Hoard is built for a home network, used by you and people you trust. It defends 
 
 ## For maintainers
 
-CI audits the Python dependencies against known vulnerabilities on every push, and Dependabot proposes updates to dependencies, base images and CI actions each week. Release images carry signed build provenance and an SBOM.
+CI audits the Rust dependencies against known vulnerabilities on every push, and Dependabot proposes updates to dependencies, base images and CI actions each week. Release images carry signed build provenance and an SBOM.

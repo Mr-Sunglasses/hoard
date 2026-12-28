@@ -10,17 +10,15 @@ For a bigger change, please open an issue first to talk it through, so your time
 
 ## Setting up
 
-You need [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you) and, to check the JavaScript, Node.js.
+You need [Rust](https://rustup.rs/), a C compiler and, to check the JavaScript, Node.js.
 
 ```bash
 git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
-uv sync
 mkdir -p models config
-MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config HF_HOME=$PWD/models/.hf-home \
-  uv run uvicorn app.main:app --reload --port 8080
+MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config LISTEN=127.0.0.1:8080 cargo run
 ```
 
-Open <http://localhost:8080>. Python changes reload by themselves; for the UI, edit a file under `app/static/` and reload the page. There's no build step.
+Open <http://localhost:8080>. For the UI, edit a file under `ui/` and reload the page: debug builds read it from disk, release builds have it inside the binary.
 
 [How it works](docs/ARCHITECTURE.md) explains the code layout and design.
 
@@ -29,29 +27,30 @@ Open <http://localhost:8080>. Python changes reload by themselves; for the UI, e
 Run what CI runs:
 
 ```bash
-uv run pytest -q                                                        # tests
-uvx ruff@0.14.5 check .                                                 # lint
-find app/static/js -name '*.js' -print0 | xargs -0 -n1 node --check     # JavaScript parses
-docker build -t hoard .                                                 # the image builds
+cargo fmt --check                                              # format
+cargo clippy --all-targets -- -D warnings                      # lint
+cargo test                                                     # tests
+find ui/js -name '*.js' -print0 | xargs -0 -n1 node --check    # JavaScript parses
+docker build -t hoard .                                        # the image builds
 ```
 
 And check that:
 
-- New behaviour has a test. Tests never touch the network: fake Hugging Face with `monkeypatch` (see `fake_hub` in `tests/test_jobs.py`).
+- New behaviour has a test. Tests never touch the internet: they talk to the fake Hugging Face in `tests/api/common.rs`, which can stall, drop connections, corrupt data and go down.
 - Docs match: the README for anything a user sees, `docs/API.md` for API changes, `docs/ARCHITECTURE.md` for design changes, and an entry under **Unreleased** in `CHANGELOG.md`.
-- A new setting is in `app/config.py`, `.env.example`, `docker-compose.yml` and the settings tables in the README and `docs/DEPLOYMENT.md`.
+- A new setting is in `src/config.rs`, `.env.example`, `docker-compose.yml` and the settings tables in the README and `docs/DEPLOYMENT.md`.
 
 ## Style
 
 - **Plain words.** UI text, errors and docs are written for someone running a NAS, not a developer: short sentences, say what happened and what to do about it.
 - **Few moving parts.** No database, no frontend framework, no bundler. A new dependency needs a good reason.
-- **Python:** type hints on public functions, docstrings that explain *why*, and modules that match the code map in `docs/ARCHITECTURE.md`. Routes stay thin and call `hub`, `storage`, `jobs` or `verify`.
+- **Rust:** comments that explain *why*, and modules that match the code map in `docs/ARCHITECTURE.md`. Routes stay thin and call `hub`, `storage`, `jobs` or `verify`. File system work goes through `blocking()`.
 - **JavaScript:** ES modules, and every bit of HTML built with the `html` template tag from `lib/dom.js`, which escapes values. Never put API data in `raw()`.
-- **Security:** keep the Content Security Policy strict (no inline scripts, nothing from other origins), and send every path through `storage.model_dir()` or `storage.inside()`.
+- **Security:** keep the Content Security Policy strict (no inline scripts, nothing from other origins), and send every path through `storage::model_dir()` or `storage::is_safe_path()`.
 
 ## Releasing (maintainers)
 
-1. Move the **Unreleased** notes in `CHANGELOG.md` under a new version heading, and set the same version in `pyproject.toml`. Run `uv lock`.
+1. Move the **Unreleased** notes in `CHANGELOG.md` under a new version heading, and set the same version in `Cargo.toml`. Run `cargo check` to update `Cargo.lock`.
 2. Commit, then tag and push: `git tag v1.2.0 && git push origin main v1.2.0`.
 3. The release workflow runs every check, publishes `ghcr.io/mr-sunglasses/hoard` for amd64 and arm64 (tags `1.2.0`, `1.2`, `1`, `latest`), and creates the GitHub release from the changelog.
 

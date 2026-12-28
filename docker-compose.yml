@@ -5,7 +5,6 @@ services:
     # image: ghcr.io/mr-sunglasses/hoard:1
     container_name: hoard
     restart: unless-stopped
-    init: true                     # reaps finished download processes
     # Run as your NAS user so the downloaded files are owned by you, not root.
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:
@@ -25,11 +24,9 @@ services:
       - MAX_PARALLEL_DOWNLOADS=${MAX_PARALLEL_DOWNLOADS:-2}
       - MIN_FREE_GB=${MIN_FREE_GB:-2}
 
-    # Hardening: nothing in the container can be changed except the two volumes and /tmp,
+    # Hardening: nothing in the container can be changed except the two volumes,
     # no Linux capabilities, and no way to gain privileges.
     read_only: true
-    tmpfs:
-      - /tmp
     cap_drop:
       - ALL
     security_opt:

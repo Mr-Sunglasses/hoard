@@ -140,6 +140,7 @@ function statusTags(model, update) {
   return [
     model.downloading && html`<span class="tag hl">downloading…</span>`,
     model.incomplete && !model.downloading && html`<span class="tag danger" title="The last download didn't finish. Resume it to complete the files.">unfinished</span>`,
+    !model.downloading && model.partial_bytes > 0 && html`<span class="tag" title="Kept so the download can continue">${format.bytes(model.partial_bytes)} part-downloaded</span>`,
     update?.checking && html`<span class="tag">checking…</span>`,
     update?.error && html`<span class="tag danger" title="${update.error}">check failed</span>`,
     update?.update_available && html`<span class="tag warn">update available!</span>`,
@@ -206,7 +207,7 @@ function verifyBox(model) {
   const checkButton = (label) => html`<button class="btn sm" data-action="verify">${icon("check")}${label}</button>`;
 
   if (!run) {
-    return html`${checkButton("Check files")}<span class="hint">re-reads every file and compares it with Hugging Face's hashes</span>`;
+    return html`${checkButton("Check files")}<span class="hint">re-reads every file and compares it with Hugging Face's checksums</span>`;
   }
   if (VERIFY_RUNNING.includes(run.status)) {
     const percent = run.total_bytes ? (run.checked_bytes / run.total_bytes) * 100 : 0;

@@ -14,15 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
       - name: Lint
-        run: uvx ruff@0.14.5 check .
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests
-        run: uv run --locked pytest -q
+        run: cargo test --locked
       - name: Check the JavaScript parses
-        run: find app/static/js -name '*.js' -print0 | xargs -0 -n1 node --check
+        run: find ui/js -name '*.js' -print0 | xargs -0 -n1 node --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Audit dependencies for known vulnerabilities
-        run: uv export --locked --no-dev --format requirements-txt | uvx pip-audit --strict --disable-pip -r /dev/stdin
+        run: cargo audit
 
   docker:
     runs-on: ubuntu-latest
@@ -32,14 +38,14 @@ jobs:
         run: docker build -t hoard .
       - name: Start it like docker-compose.yml does and wait for the health check
         run: |
-          docker run -d --name hoard --init --read-only --tmpfs /tmp --cap-drop ALL \
+          docker run -d --name hoard --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true -e APP_PASSWORD=ci hoard
-          for _ in $(seq 30); do
+          for _ in $(seq 40); do
             [ "$(docker inspect -f '{{.State.Health.Status}}' hoard)" = healthy ] && exit 0
-            sleep 2
+            sleep 1
           done
           docker logs hoard; exit 1
       - name: Stop it cleanly within Docker's grace period
         run: |
           docker stop -t 10 hoard
-          docker logs hoard 2>&1 | grep -q "Application shutdown complete" || { docker logs hoard; exit 1; }
+          docker logs hoard 2>&1 | grep -q "Stopped cleanly" || { docker logs hoard; exit 1; }

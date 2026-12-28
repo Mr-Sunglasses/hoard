@@ -16,7 +16,7 @@ This guide covers running Hoard for real: installing, putting it behind a revers
 ## What you need
 
 - A Linux machine with Docker and Docker Compose v2: a home server, a NAS, or a Raspberry Pi 4/5. Images are published for `amd64` and `arm64`.
-- Little memory and CPU: Hoard is one small Python server, plus one Python process per running download (`MAX_PARALLEL_DOWNLOADS`, 2 by default).
+- Very little memory: Hoard is one small program that needs a few dozen MB, also while downloading. Verifying downloads takes some CPU.
 - Disk space for your models. Hoard writes them as plain files, so any local disk or NAS volume works. Network shares (NFS, SMB) work too, but hashing files with **Check files** is slower over the network.
 
 ## Install
@@ -75,7 +75,7 @@ Edit `.env`: set `PUID`/`PGID` to the output of `id -u` and `id -g`, and set `AP
 ```bash
 docker compose up -d          # option A
 docker compose up -d --build  # option B
-docker compose logs -f hoard  # look for "Application startup complete"
+docker compose logs -f hoard  # look for "Hoard 1.0.0 on 0.0.0.0:8080"
 ```
 
 Open `http://<server-ip>:8080`.
@@ -189,16 +189,16 @@ docker compose pull && docker compose up -d
 git pull && docker compose up -d --build
 ```
 
-On `docker stop` (and so on every update), Hoard stops running downloads within a few seconds and saves them as unfinished. They continue when Hoard starts again, keeping every finished file; only a partly downloaded file starts over.
+On `docker stop` (and so on every update), Hoard stops running downloads within a few seconds and saves them as unfinished. They continue from the same byte when Hoard starts again.
 
 To roll back, pin the previous version (`image: ghcr.io/mr-sunglasses/hoard:1.0.0`, or `git checkout v1.0.0`) and run the same commands. [CHANGELOG.md](../CHANGELOG.md) lists what changed in each release, and anything that needs your attention.
 
 ## Backups
 
-- **Models** are plain files in plain folders, so any backup tool works: `rsync`, restic, borg, or your NAS's snapshots. Each folder's `.hoard.json` records the repo and exact commit, so a restored model can still be updated and checked. The `.cache/` folders only hold resume data and can be left out.
+- **Models** are plain files in plain folders, so any backup tool works: `rsync`, restic, borg, or your NAS's snapshots. Each folder's `.hoard.json` records the repo and exact commit, so a restored model can still be updated and checked. The `.cache/` folders only hold unfinished files and can be left out.
 - **`config/`** holds the UI-saved token and the download list. Both are easy to recreate, so backing it up is optional. If you do, keep the backup private.
 
-To check a restored model, open it in the library and click **Check files**: every file is compared with the hashes Hugging Face published for that commit.
+To check a restored model, open it in the library and click **Check files**: every file is compared with the checksums Hugging Face published for that commit. That works without internet, since they're saved in `.hoard.json`.
 
 ## Monitoring
 
@@ -212,13 +212,12 @@ To check a restored model, open it in the library and click **Check files**: eve
 
 ## Running without Docker
 
-Hoard is a normal Python app, so it also runs under systemd or on a desktop. You need [uv](https://docs.astral.sh/uv/).
+Hoard is a single program, so it also runs under systemd or on a desktop. To build it you need [Rust](https://rustup.rs/) and a C compiler.
 
 ```bash
 git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
-uv sync --locked --no-dev
-MODELS_DIR=/srv/models CONFIG_DIR=$HOME/.config/hoard HF_HOME=/srv/models/.hf-home \
-APP_PASSWORD=change-me uv run uvicorn app.main:app --host 0.0.0.0 --port 8080 --timeout-graceful-shutdown 5
+cargo build --release --locked
+MODELS_DIR=/srv/models CONFIG_DIR=$HOME/.config/hoard APP_PASSWORD=change-me ./target/release/hoard
 ```
 
 All the settings below work as environment variables.
@@ -236,3 +235,4 @@ All the settings below work as environment variables.
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused, and a running one stops if free space drops below half of it. |
 | `MODELS_DIR` / `CONFIG_DIR` | `/models` / `/config` | Where models and settings live. Change the volumes instead when using Docker. |
+| `LISTEN` | `0.0.0.0:8080` | The address and port the program itself listens on. With Docker, use `BIND_ADDRESS` and `PORT` instead. |

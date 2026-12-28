@@ -1,0 +1,371 @@
+//! The HTTP API (see docs/API.md) and the web UI. Routes stay thin: they check input and
+//! call `hub`, `storage`, `jobs` or `verify`.
+
+use std::{fs, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    App,
+    checksum::hex,
+    claims::Use,
+    error::{Error, Result, blocking},
+    guard,
+    hub::{self, Search, SearchResult, TokenOwner},
+    jobs::{self, JobView},
+    storage::{self, FileEntry, Meta},
+    verify::{self, CheckView},
+};
+
+type S = State<Arc<App>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    let guarded = app.clone();
+    Router::new()
+        .route("/", get(|headers: HeaderMap| async move { asset("index.html", &headers) }))
+        .route(
+            "/static/{*path}",
+            get(|Path(path): Path<String>, headers: HeaderMap| async move { asset(&path, &headers) }),
+        )
+        .route("/healthz", get(|| async { ok() }))
+        .route("/api/search", get(search))
+        .route("/api/repo", get(repo))
+        .route("/api/downloads", get(list_downloads).post(start_download))
+        .route("/api/downloads/clear", post(clear_downloads))
+        .route("/api/downloads/{id}", delete(stop_download))
+        .route("/api/library", get(library))
+        .route("/api/library/{name}", delete(delete_model))
+        .route("/api/library/{name}/files", get(model_files))
+        .route("/api/library/{name}/check", get(check_update))
+        .route("/api/library/{name}/update", post(update_model))
+        .route("/api/library/{name}/verify", get(check_status).post(check_files))
+        .route("/api/library/{name}/repair", post(repair))
+        .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
+        .fallback(|_: Request| async { Error::not_found("Not found") })
+        .with_state(app)
+        .layer(middleware::from_fn_with_state(guarded, guard::guard))
+}
+
+fn ok() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+// ---------- web UI ----------
+
+/// Built into the binary. (Debug builds read the files from disk, so edits show on reload.)
+#[derive(RustEmbed)]
+#[folder = "ui/"]
+struct Ui;
+
+/// The UI is several ES module files. Browsers revalidate them every time (cheap 304s),
+/// so an update never runs a mix of old and new modules.
+fn asset(path: &str, headers: &HeaderMap) -> Response {
+    let Some(file) = Ui::get(path) else {
+        return Error::not_found("Not found").into_response();
+    };
+    let etag = format!("\"{}\"", &hex(&file.metadata.sha256_hash())[..32]);
+    let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let caching = [(header::CACHE_CONTROL, "no-cache".to_owned()), (header::ETAG, etag.clone())];
+    // A proxy that compresses may turn the tag into a weak one: W/"…"
+    if known.is_some_and(|tags| tags.split(',').any(|t| t.trim().trim_start_matches("W/") == etag)) {
+        return (StatusCode::NOT_MODIFIED, caching).into_response();
+    }
+    let mime = file.metadata.mimetype();
+    let content_type = if mime.starts_with("text/") { format!("{mime}; charset=utf-8") } else { mime.to_owned() };
+    (caching, [(header::CONTENT_TYPE, content_type)], file.data).into_response()
+}
+
+// ---------- browse ----------
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct SearchParams {
+    q: String,
+    sort: String,
+    task: String,
+    limit: u32,
+}
+
+impl Default for SearchParams {
+    fn default() -> Self {
+        Self { q: String::new(), sort: "downloads".into(), task: String::new(), limit: 30 }
+    }
+}
+
+async fn search(State(app): S, params: Result<Query<SearchParams>, QueryRejection>) -> Result<Json<Vec<SearchResult>>> {
+    let Query(SearchParams { q, sort, task, limit }) = params?;
+    Ok(Json(app.hub.search(Search { query: q.trim(), task: &task, sort: &sort, limit }).await?))
+}
+
+#[derive(Deserialize)]
+struct RepoParams {
+    repo_id: String,
+    #[serde(default)]
+    revision: String,
+}
+
+fn or_main(revision: &str) -> &str {
+    if revision.trim().is_empty() { "main" } else { revision.trim() }
+}
+
+async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) -> Result<Json<Value>> {
+    let Query(params) = params?;
+    let info = app.hub.model_info(params.repo_id.trim(), or_main(&params.revision)).await?;
+    let dir = app.config.models_dir.join(storage::folder_for(&info.id));
+    let in_library = blocking(move || Ok(storage::read_meta(&dir).is_some_and(|m| !m.incomplete))).await?;
+    let files: Vec<_> = info
+        .files
+        .iter()
+        .map(|f| json!({ "path": f.path, "size": f.size, "pickle": storage::is_pickle(&f.path) }))
+        .collect();
+    Ok(Json(json!({
+        "id": info.id,
+        "sha": info.sha,
+        "gated": info.gated,
+        "pipeline_tag": info.pipeline_tag,
+        "library_name": info.library_name,
+        "license": info.license,
+        "downloads": info.downloads,
+        "likes": info.likes,
+        "files": files,
+        "in_library": in_library,
+        "security": info.security,
+    })))
+}
+
+// ---------- downloads ----------
+
+#[derive(Deserialize)]
+struct DownloadRequest {
+    repo_id: String,
+    revision: Option<String>,
+    /// Exact file paths or patterns; None means the whole repo.
+    include: Option<Vec<String>>,
+}
+
+async fn start_download(State(app): S, body: Result<Json<DownloadRequest>, JsonRejection>) -> Result<Json<JobView>> {
+    let Json(request) = body?;
+    let revision = or_main(request.revision.as_deref().unwrap_or("")).to_owned();
+    let request = jobs::Request {
+        repo_id: request.repo_id.trim(),
+        revision: &revision,
+        include: request.include,
+        pin: None,
+        again: Vec::new(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
+}
+
+async fn list_downloads(State(app): S) -> Json<Vec<JobView>> {
+    Json(app.jobs.all())
+}
+
+async fn stop_download(State(app): S, Path(id): Path<String>) -> Result<Json<Value>> {
+    app.jobs.cancel(&id).await?;
+    Ok(ok())
+}
+
+async fn clear_downloads(State(app): S) -> Json<Value> {
+    app.jobs.clear_finished();
+    ok()
+}
+
+// ---------- library ----------
+
+#[derive(Deserialize)]
+struct LibraryParams {
+    /// Scan every folder again instead of using remembered summaries.
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn library(State(app): S, params: Result<Query<LibraryParams>, QueryRejection>) -> Result<Json<Value>> {
+    let Query(LibraryParams { refresh }) = params?;
+    blocking(move || {
+        if refresh {
+            app.shelf.forget_all();
+        }
+        let models: Vec<_> = app
+            .shelf
+            .folders()
+            .iter()
+            .map(|dir| {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                let mut model = app.shelf.summary(dir);
+                model.insert("downloading".into(), app.claims.holds(&name, Use::Download).into());
+                model
+            })
+            .collect();
+        Ok(Json(json!({
+            "models_dir": app.config.models_dir.to_string_lossy(),
+            "models": models,
+            "disk": app.shelf.disk()?,
+            "problems": app.shelf.setup_problems(),
+        })))
+    })
+    .await
+}
+
+async fn model_files(State(app): S, Path(name): Path<String>) -> Result<Json<Vec<FileEntry>>> {
+    blocking(move || {
+        let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+        Ok(Json(storage::list_files(&dir)))
+    })
+    .await
+}
+
+/// Folders copied in by hand can't be checked or updated: Hoard doesn't know where they came from.
+async fn managed_meta(app: &Arc<App>, name: String) -> Result<Meta> {
+    let models_dir = app.config.models_dir.clone();
+    blocking(move || {
+        storage::read_meta(&storage::existing_model_dir(&models_dir, &name)?)
+            .ok_or_else(|| Error::bad_request("This folder was not downloaded by Hoard"))
+    })
+    .await
+}
+
+async fn check_update(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
+    let meta = managed_meta(&app, name).await?;
+    let latest = app.hub.model_info(&meta.repo_id, or_main(&meta.revision)).await?.sha;
+    Ok(Json(json!({
+        "update_available": meta.sha.as_ref() != Some(&latest),
+        "latest_sha": latest,
+        "local_sha": meta.sha,
+    })))
+}
+
+/// Fetch the newest revision, or the missing files of an unfinished model.
+async fn update_model(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
+    let meta = managed_meta(&app, name).await?;
+    let request = jobs::Request {
+        repo_id: &meta.repo_id,
+        revision: or_main(&meta.revision),
+        include: meta.include,
+        pin: None,
+        again: Vec::new(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
+}
+
+async fn check_files(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
+    let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+    let claim = app.claims.claim(&name, Use::Check)?;
+    let meta = managed_meta(&app, name.clone()).await?;
+    if meta.incomplete {
+        return Err(Error::conflict("Finish the download before checking the files"));
+    }
+    Ok(Json(app.checks.start(&name, dir, meta, claim)))
+}
+
+async fn check_status(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
+    let status = app.checks.status(&name);
+    Ok(Json(status.ok_or_else(|| Error::not_found("This model hasn't been checked yet"))?))
+}
+
+/// Download the files the last check found damaged or missing again, from the same commit.
+async fn repair(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
+    let meta = managed_meta(&app, name.clone()).await?;
+    let check = app.checks.status(&name).filter(|c| c.status == verify::Status::Done && !c.problems.is_empty());
+    let check = check.ok_or_else(|| Error::bad_request("Check the files first; there's nothing to repair"))?;
+    let request = jobs::Request {
+        repo_id: &meta.repo_id,
+        revision: or_main(&meta.revision),
+        include: meta.include,
+        pin: meta.sha.as_deref(),
+        again: check.problems.into_iter().map(|p| p.path).collect(),
+    };
+    Ok(Json(app.jobs.start(request).await?))
+}
+
+async fn delete_model(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
+    let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
+    let claim = app.claims.claim(&name, Use::Delete)?;
+    blocking(move || {
+        let _claim = claim;
+        // For a symlink, remove only the link: what it points to isn't inside the models folder.
+        let result = if dir.is_symlink() { fs::remove_file(&dir) } else { fs::remove_dir_all(&dir) };
+        app.shelf.forget(&name);
+        app.checks.forget(&name);
+        result.map_err(|e| Error::io("delete", &dir, e))?;
+        Ok(ok())
+    })
+    .await
+}
+
+// ---------- settings ----------
+// The token is never sent back to the browser, only who it belongs to.
+
+fn token_json(owner: TokenOwner) -> Value {
+    json!({ "user": owner.user, "token_name": owner.token_name, "role": owner.role })
+}
+
+async fn token_status(State(app): S) -> Json<Value> {
+    let token = app.hub.token();
+    let mut status = json!({
+        "source": token.as_ref().map(|_| if app.hub.has_env_token() { "env" } else { "ui" }),
+        "ui_writable": !app.hub.has_env_token(),
+        // Lets the UI warn when anyone on the network could use the token.
+        "protected": app.config.app_password.is_some(),
+    });
+    if let Some(token) = token {
+        status["hint"] = hub::token_hint(&token).into();
+        match app.hub.token_owner(&token).await {
+            Ok(Some(owner)) => {
+                status["valid"] = true.into();
+                status.as_object_mut().unwrap().extend(token_json(owner).as_object().unwrap().clone());
+            }
+            Ok(None) => status["valid"] = false.into(),
+            // We couldn't ask, which says nothing about the token.
+            Err(err) => {
+                status["valid"] = Value::Null;
+                status["error"] = err.message.into();
+            }
+        }
+    }
+    Json(status)
+}
+
+#[derive(Deserialize)]
+struct TokenRequest {
+    token: String,
+}
+
+async fn save_token(State(app): S, body: Result<Json<TokenRequest>, JsonRejection>) -> Result<Json<Value>> {
+    if app.hub.has_env_token() {
+        return Err(Error::conflict("HF_TOKEN is set on the server, remove it there first to manage the token here"));
+    }
+    let Json(request) = body?;
+    let token = request.token.trim().to_owned();
+    if !hub::looks_like_token(&token) {
+        return Err(Error::bad_request("That doesn't look like a Hugging Face token (they start with hf_)"));
+    }
+    let owner = app.hub.token_owner(&token).await?.ok_or_else(|| {
+        Error::bad_request("Hugging Face rejected this token. Check that it's copied correctly and not revoked")
+    })?;
+    let config_dir = app.config.config_dir.clone();
+    blocking(move || app.hub.save_token(&token).map_err(|e| Error::io("save the token in", &config_dir, e))).await?;
+    let mut saved = token_json(owner);
+    saved["ok"] = true.into();
+    Ok(Json(saved))
+}
+
+async fn remove_token(State(app): S) -> Result<Json<Value>> {
+    if app.hub.has_env_token() {
+        return Err(Error::conflict("This token comes from HF_TOKEN on the server and can only be removed there"));
+    }
+    blocking(move || app.hub.remove_token()).await?;
+    Ok(ok())
+}

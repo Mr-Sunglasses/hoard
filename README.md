@@ -13,6 +13,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 - **Pick only the files you need.** A GGUF repo can hold 40 GB of quantizations when you want one 2 GB file. Hoard preselects a sensible one (Q4_K_M) and shows the total before you download.
 - **Keep track of it all.** Size, format, license and revision of every model, update checks, and free disk space.
 - **Use it from any device.** It's a web page, so it works from a phone, with no SSH needed.
+- **Safe to interrupt, safe to keep.** Downloads resume from the exact byte after a stop, a crash or a lost connection. Every file is verified before it lands on your shelf, and can be checked again years later, offline.
 - **Plain files.** Normal folders with the repo's own file names, not a hash-named cache.
 
 <p>
@@ -61,9 +62,9 @@ Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-
 
 **Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk.
 
-**Download.** The Downloads tab shows progress, speed and time left. Two downloads run at a time and the rest wait their turn. If the connection drops, Hoard retries by itself (after 15 s, 1 min and 5 min). After a restart or power cut, unfinished downloads continue on their own. **Stop** and **Resume** keep every finished file, but a file that was partly downloaded starts over.
+**Download.** The Downloads tab shows progress, speed and time left. Two downloads run at a time and the rest wait their turn. If the connection drops, Hoard retries by itself (after 15 s, 1 min and 5 min). After a restart or power cut, unfinished downloads continue on their own. **Stop** keeps what's there, and **Resume** continues from the same byte.
 
-**Library.** Click a row to see its files. ↻ checks for a newer revision, and **Update** fetches it with the same file selection. **Check files** compares every file with Hugging Face's hashes, and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*.
+**Library.** Click a row to see its files. ↻ checks for a newer revision, and **Update** fetches it with the same file selection. **Check files** compares every file with Hugging Face's checksums (saved with the model, so it works offline), and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
 
 **Pickle warnings.** `.bin`, `.pt` and `.pth` files use Python pickle, which can run code when loaded with `torch.load()`. Hoard tags them, warns before downloading them, and shows the results of Hugging Face's security scan. Prefer safetensors when a repo offers both.
 
@@ -83,8 +84,7 @@ Each repo gets one folder named `<org>__<model>`:
 /srv/models/
 ├── bartowski__Llama-3.2-3B-Instruct-GGUF/
 │   ├── Llama-3.2-3B-Instruct-Q4_K_M.gguf
-│   ├── .hoard.json      ← Hoard's notes: repo, commit, file selection
-│   └── .cache/          ← resume data
+│   └── .hoard.json      ← Hoard's notes: repo, commit, file selection, checksums
 └── HuggingFaceTB__SmolLM2-135M-Instruct/
     ├── config.json
     └── model.safetensors
@@ -162,7 +162,7 @@ What Hoard does on its own:
 
 ## Credits
 
-Built on [FastAPI](https://fastapi.tiangolo.com/) and [`huggingface_hub`](https://github.com/huggingface/huggingface_hub). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`app/static/fonts/`](app/static/fonts)).
+Built with [Axum](https://github.com/tokio-rs/axum), [Tokio](https://tokio.rs/) and [reqwest](https://github.com/seanmonstar/reqwest). Fonts: [Caveat](https://fonts.google.com/specimen/Caveat), [Patrick Hand](https://fonts.google.com/specimen/Patrick+Hand) and [Courier Prime](https://fonts.google.com/specimen/Courier+Prime) (SIL Open Font License, texts in [`ui/fonts/`](ui/fonts)).
 
 Hoard isn't affiliated with Hugging Face. Each model's license is set by its authors and shown in the app. Check it before you use a model.
 

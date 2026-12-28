@@ -1,8 +1,4 @@
-__pycache__/
-*.pyc
 .env
-models/
-config/
-.venv/
-.pytest_cache/
-.ruff_cache/
+/models/
+/config/
+/target
