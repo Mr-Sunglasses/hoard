@@ -144,7 +144,7 @@ test("an update keeps the old version, and a removed model is flagged", async ({
 
   await hub("remove");
   await page.getByTitle("Check for updates").click();
-  await expect(page.locator(".toast").first()).toContainText("1 model is no longer on Hugging Face");
+  await expect(page.locator(".toast", { hasText: "1 model is no longer on Hugging Face" })).toBeVisible();
   await expect(diary).toContainText("gone from Hugging Face");
   await expect(diary.getByRole("button", { name: "Update", exact: true })).toHaveCount(0);
   await diary.getByTitle("Delete", { exact: true }).click();
