@@ -154,12 +154,16 @@ fn check_password(lockout: &Lockout, visitor: IpAddr, headers: &HeaderMap, passw
         lockout.succeeded(visitor);
         return Ok(());
     }
-    // The browser's first request, without a password, isn't a wrong guess.
-    if headers.contains_key(header::AUTHORIZATION) {
+    // The browser's first request, without a password, isn't a wrong guess. Nor is a Hugging Face
+    // token, which other programs send along by themselves: it's never accepted.
+    let guess =
+        headers.get(header::AUTHORIZATION).is_some_and(|v| !v.as_bytes().to_ascii_lowercase().starts_with(b"bearer "));
+    if guess {
         lockout.failed(visitor, now);
     }
     let ask = [(header::WWW_AUTHENTICATE, "Basic realm=\"Hoard\", charset=\"UTF-8\"")];
-    Err((StatusCode::UNAUTHORIZED, ask).into_response())
+    let message = "Hoard needs its password. Programs can send it as http://hoard:PASSWORD@host:port";
+    Err((StatusCode::UNAUTHORIZED, ask, [("x-error-message", message)], message).into_response())
 }
 
 /// HTTP Basic auth. Any username is accepted; only the password matters.

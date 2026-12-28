@@ -15,6 +15,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 - **Nothing gets lost.** Updating a model keeps the version you had, and you can go back to it offline. The model card and license are always saved along. Models that vanish from Hugging Face are flagged, so you know which copies are precious.
 - **Use it from any device.** It's a web page, so it works from a phone, with no SSH needed.
 - **Safe to interrupt, safe to keep.** Downloads resume from the exact byte after a stop, a crash or a lost connection. Every file is verified before it lands on your shelf, and can be checked again years later, offline.
+- **One shelf for every computer.** transformers, llama.cpp and other programs on your network can load models from Hoard as if it were Hugging Face, at the speed of your network and without internet.
 - **Plain files.** Normal folders with the repo's own file names, not a hash-named cache.
 
 <p>
@@ -72,6 +73,19 @@ Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-
 **Old versions.** An update keeps the version you had. Open the model to see its old versions, go back to one (no internet needed), or delete it. Files that didn't change are stored only once, so a version takes only the space of what's different. Each one is a complete folder, `<model>/.hoard-versions/<commit>/`, that other programs can load. Don't edit model files in place: an unchanged file is the same file in every version. Set `KEEP_VERSIONS` to limit how many are kept.
 
 **Gone from Hugging Face.** This tag means Hugging Face no longer has the model: it was deleted, taken down or made private. Your copy keeps working, and Hoard warns you before you delete it. A renamed model is tagged *renamed* and still gets updates.
+
+**On your other computers.** Point a program that downloads from Hugging Face at Hoard, and it finds the models on your shelf:
+
+```bash
+export HF_ENDPOINT=http://nas:8080                          # without a password
+export HF_ENDPOINT=http://hoard:YOUR_PASSWORD@nas:8080      # with APP_PASSWORD set
+
+hf download Qwen/Qwen2.5-7B-Instruct
+llama-server -hf bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M
+python -c 'from transformers import AutoTokenizer; AutoTokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")'
+```
+
+It works with anything built on `huggingface_hub` (transformers, diffusers, vLLM…) and with llama.cpp. Only finished models on your shelf are offered, with the files you saved; Hoard doesn't fetch missing ones. For an old version, use its commit as the revision. Folders you added by hand work too: `me__mine` is `me/mine`. Use letters and digits in the password, since other characters need escaping in an address. These programs also send your Hugging Face token along if they have one. Hoard ignores it, but over plain HTTP others on the network could read it, so unset `HF_TOKEN` there if you don't need it.
 
 **Pickle warnings.** `.bin`, `.pt` and `.pth` files use Python pickle, which can run code when loaded with `torch.load()`. Hoard tags them, warns before downloading them, and shows the results of Hugging Face's security scan. Prefer safetensors when a repo offers both.
 

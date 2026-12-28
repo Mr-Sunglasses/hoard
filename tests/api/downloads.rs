@@ -214,6 +214,8 @@ async fn one_download_per_model_and_no_delete_meanwhile() {
     assert_eq!(w.call("DELETE", &format!("/api/library/{FOLDER}"), None).await.0, 409);
     assert_eq!(w.shelf().await[FOLDER]["downloading"], true);
 
+    // Stopped before anything is saved, a new model leaves no folder to delete.
+    w.job_when("saving data", |j| j["done_bytes"].as_u64() > Some(0)).await;
     w.call("DELETE", &format!("/api/downloads/{}", job["id"].as_str().unwrap()), None).await;
     assert_eq!(w.call("DELETE", &format!("/api/library/{FOLDER}"), None).await.0, 200);
     assert!(!w.model().exists());

@@ -84,6 +84,12 @@ test("download, check, repair and delete a model", async ({ page }) => {
   await model.getByRole("button", { name: "Check files" }).click();
   await expect(model).toContainText("All 4 files match Hugging Face.");
 
+  // The command shown for other computers leads to the real files.
+  const command = await model.getByText("hf download").textContent();
+  const [, endpoint] = command!.match(/^HF_ENDPOINT=(\S+) hf download acme\/tiny$/)!;
+  const config = await page.request.get(`${endpoint}/acme/tiny/resolve/main/config.json`);
+  expect(await config.text()).toBe("{}");
+
   const weights = join(process.env.HOARD_E2E_DIR!, "models/acme__tiny/model.safetensors");
   const good = readFileSync(weights);
   const damaged = Buffer.from(good);

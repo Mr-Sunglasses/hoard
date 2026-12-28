@@ -15,6 +15,7 @@ The first release with published images.
 
 ### Added
 
+- Other computers can load models from Hoard as if it were Hugging Face: set `HF_ENDPOINT` to Hoard's address. Works offline with `huggingface_hub`, transformers and llama.cpp.
 - Updating a model keeps the version you had. Go back to it from the library, also offline, or delete it. Unchanged files are stored once. `KEEP_VERSIONS` limits how many are kept.
 - The model card and license are saved with every model, whichever files you pick.
 - Models that disappear from Hugging Face are tagged, with a warning before you delete one. Hoard checks once a day (`CHECK_EVERY_HOURS`), which also finds updates.

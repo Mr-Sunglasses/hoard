@@ -82,7 +82,7 @@ pub fn worth_keeping(meta: &Meta) -> bool {
 
 /// The files that belong to a version. If not all are recorded (models saved before version 1.0,
 /// or an interrupted repair), also those the selection covers.
-fn paths(dir: &Path, meta: &Meta) -> BTreeSet<String> {
+pub fn paths(dir: &Path, meta: &Meta) -> BTreeSet<String> {
     let mut paths: BTreeSet<_> = meta.files.keys().filter(|path| storage::is_safe_path(path)).cloned().collect();
     if meta.files.is_empty() || meta.incomplete {
         let files = storage::list_files(dir).into_iter().map(|f| f.path);

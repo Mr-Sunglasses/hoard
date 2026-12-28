@@ -12,6 +12,7 @@
   import { library } from "../state/library.svelte.ts";
   import { ui } from "../state/ui.svelte.ts";
   import FileCheckBox from "./FileCheckBox.svelte";
+  import LoadElsewhere from "./LoadElsewhere.svelte";
   import Versions from "./Versions.svelte";
 
   let { model }: { model: Model } = $props();
@@ -170,6 +171,7 @@
       {/each}
       {#if model.managed && !model.incomplete && !model.downloading}<FileCheckBox {model} />{/if}
       {#if model.version_count}<Versions {model} />{/if}
+      {#if !model.incomplete && files.length}<LoadElsewhere {model} />{/if}
     {/if}
   </div>
 {/snippet}

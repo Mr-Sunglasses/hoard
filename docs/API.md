@@ -122,6 +122,19 @@ curl -u me:secret -X POST http://nas:8080/api/downloads \
 
 `check`, `update`, `verify` and `repair` return `400` for folders added by hand.
 
+## Hugging Face compatible
+
+With `HF_ENDPOINT` set to Hoard's address, Hugging Face clients load models from the shelf ([README](../README.md#using-hoard)). These answer in Hugging Face's own format, without asking it:
+
+| Endpoint | What it returns |
+|---|---|
+| `GET /api/models/{repo}` · `.../revision/{revision}` | The model and its files |
+| `GET /api/models/{repo}/refs` | Its branch and commit |
+| `GET /api/models/{repo}/tree/{revision}/{folder}` | Files with sizes and checksums; `?recursive=true` includes subfolders |
+| `GET` · `HEAD /{repo}/resolve/{revision}/{path}` | One file. Supports `Range`, so downloads can resume |
+
+`{revision}` is the branch the model follows, or the commit of the current or an old version (at least 7 characters of it). While a model is being updated, its branch means the version before. Anything that isn't there is a `404` with `X-Error-Code: RepoNotFound`, `RevisionNotFound` or `EntryNotFound`, and errors look like `{"error": "message"}`.
+
 ## Token
 
 No endpoint ever returns the token itself.

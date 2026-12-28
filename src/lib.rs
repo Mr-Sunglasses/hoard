@@ -12,6 +12,7 @@ pub mod error;
 pub mod guard;
 pub mod hub;
 pub mod jobs;
+pub mod mirror;
 pub mod routes;
 pub mod selection;
 pub mod storage;

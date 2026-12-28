@@ -12,6 +12,7 @@ export interface Model {
   incomplete: boolean;
   downloading: boolean;
   pickle: boolean;
+  revision?: string;
   include?: string[] | null;
   license?: string | null;
   pipeline_tag?: string | null;
