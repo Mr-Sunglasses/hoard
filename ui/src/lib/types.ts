@@ -17,6 +17,8 @@ export interface Model {
   sha?: string | null;
   /** Stays at this version until it's unpinned. */
   pinned?: boolean;
+  /** Fetches new versions without asking. */
+  auto_update?: boolean;
   note?: string | null;
   include?: string[] | null;
   license?: string | null;
@@ -98,6 +100,16 @@ export interface Shelf {
   problems: string[];
   /** Old versions kept per model (KEEP_VERSIONS); null keeps them all. */
   keep_versions: number | null;
+  /** Files other programs ask for are fetched (FETCH_MISSING). */
+  fetch_missing: boolean;
+  /** Hoard looks for updates by itself (CHECK_EVERY_HOURS). */
+  checks_daily: boolean;
+}
+
+/** Where notifications go (NOTIFY_URL); null if nowhere. */
+export interface Notifications {
+  service: "ntfy" | "discord" | "slack" | "webhook" | null;
+  host: string | null;
 }
 
 export interface FileEntry {
@@ -124,6 +136,8 @@ export interface Job {
   revision: string;
   sha: string;
   pinned: boolean;
+  /** Another program asked for it. */
+  demand: boolean;
   include: string[] | null;
   file_count: number;
   total_bytes: number;

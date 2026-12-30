@@ -16,13 +16,17 @@ The first release with published images.
 ### Added
 
 - Other computers can load models from Hoard as if it were Hugging Face: set `HF_ENDPOINT` to Hoard's address. Works offline with `huggingface_hub`, transformers and llama.cpp.
+- Fetch on demand: with `FETCH_MISSING=true`, a model another program asks for is fetched from Hugging Face and kept, and the program gets it while it's being saved.
+- Notifications on ntfy, Discord, Slack or any webhook (`NOTIFY_URL`) when a download finishes or fails, an update is out, or a model disappears from Hugging Face.
+- Models can update by themselves: tick **Update by itself** in a model's versions. Pinned models never do.
+- Download speed limit (`MAX_SPEED_MB`), shared by all downloads.
 - Updating a model keeps the version you had. Go back to it from the library, also offline, or delete it. Unchanged files are stored once. `KEEP_VERSIONS` limits how many are kept.
 - Pin a version so Hoard never replaces or deletes it by itself, and write notes on versions.
 - **Update** first shows what changed and how much there is to download, and lets you keep or replace the version you have.
 - Download another branch or an older commit of a model, from **Other versions** in its panel.
 - The model card and license are saved with every model, whichever files you pick.
 - Models that disappear from Hugging Face are tagged, with a warning before you delete one. Hoard checks once a day (`CHECK_EVERY_HOURS`), which also finds updates.
-- Docker images for amd64 and arm64 at `ghcr.io/mr-sunglasses/hoard`, with signed build provenance and an SBOM.
+- Docker images for amd64 and arm64 at `ghcr.io/homelabshq/hoard`, with signed build provenance and an SBOM.
 - `TRUSTED_PROXIES` setting: behind a reverse proxy, a visitor who gets the password wrong ten times no longer locks everyone else out.
 - **Check files** compares every file with Hugging Face's checksums for the downloaded commit, also offline; **Repair** downloads damaged or missing files again.
 - Unfinished downloads continue after a restart or power cut, and network errors are retried automatically (after 15 s, 1 min and 5 min).
@@ -31,6 +35,7 @@ The first release with published images.
 - Pickle warnings for `.bin`, `.pt` and `.pth` files, and Hugging Face's security scan results on each repo.
 - Host check (`ALLOWED_HOSTS`) against DNS rebinding, a lockout after ten wrong passwords, and a strict Content Security Policy.
 - Deployment guide (reverse proxies, updates, backups, monitoring), security policy and contributing guide.
+- A logo of its own: an H that is a shelf, with a model on it.
 
 ### Fixed
 

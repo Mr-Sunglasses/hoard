@@ -14,19 +14,7 @@
 .top-actions { display: flex; gap: 8px; margin-left: auto; }
 
 .brand { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
-.brand-mark {
-  --r: 52% 48% 55% 45% / 46% 56% 44% 54%;
-  --r2: 46% 54% 44% 56% / 55% 45% 53% 47%;
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  border-radius: var(--r);
-  background: var(--hl-solid);
-  color: var(--hl-text);
-  transform: rotate(-4deg);
-}
-.brand-mark svg { width: 26px; height: 26px; stroke-width: 2; }
+.brand-mark { width: 48px; height: 48px; transform: rotate(-3deg); }
 .brand-name { font: 700 34px/1 var(--font-hand); letter-spacing: .3px; }
 .brand-name small {
   display: block;
@@ -241,3 +229,11 @@ main { max-width: 1120px; margin: 0 auto; padding: 18px 16px 90px; }
 .version-picker .commit { flex: 1; min-width: 0; }
 .version-picker .select { max-width: 100%; }
 .version-picker select { width: 100%; text-overflow: ellipsis; }
+
+/* settings, second part */
+.modal h3.next { margin-top: 22px; font-size: 28px; }
+.notify { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+/* Scrolling cuts off the tape and the pencil outline, so only where there's no room. */
+@media (max-height: 660px) { .modal { overflow-y: auto; } }
+
+.files .auto-update .hint { display: block; padding: 0; word-break: normal; font-size: 15.5px; }

@@ -6,10 +6,13 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{Response, StatusCode, header};
@@ -61,12 +64,60 @@ fn fatal(message: impl Into<String>) -> Trouble {
     Trouble::Stop(Stop::failed(message))
 }
 
+/// How far a file is, for everyone who's interested.
+#[derive(Default, Debug)]
+pub struct Progress {
+    /// Bytes on disk.
+    pub bytes: AtomicU64,
+    /// How often its data turned out to be useless and was thrown away.
+    pub restarts: AtomicU32,
+    /// It's in place and verified.
+    ready: AtomicBool,
+}
+
+impl Progress {
+    pub fn at(bytes: u64) -> Self {
+        Self { bytes: bytes.into(), ..Self::default() }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Acquire)
+    }
+
+    pub fn finished(&self, size: u64) {
+        self.bytes.store(size, Relaxed);
+        self.ready.store(true, Release);
+    }
+}
+
+/// Keeps all downloads together below MAX_SPEED_MB.
+pub struct Limiter {
+    rate: Option<u64>,
+    /// When everything let through so far would have arrived at exactly that speed.
+    busy_until: Mutex<Instant>,
+}
+
+impl Limiter {
+    pub fn new(rate: Option<u64>) -> Self {
+        Self { rate, busy_until: Mutex::new(Instant::now()) }
+    }
+
+    /// How long to wait before taking more, having just received this many bytes.
+    fn wait_after(&self, bytes: usize, now: Instant) -> Duration {
+        let Some(rate) = self.rate else { return Duration::ZERO };
+        let mut busy_until = self.busy_until.lock().unwrap();
+        *busy_until = (*busy_until).max(now) + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        *busy_until - now
+    }
+}
+
 pub struct Fetch<'a> {
     pub hub: &'a Hub,
     pub repo_id: &'a str,
     pub sha: &'a str,
     pub model_dir: &'a Path,
     pub retry_delay: Duration,
+    pub limiter: &'a Limiter,
     pub cancel: &'a CancellationToken,
 }
 
@@ -88,10 +139,10 @@ pub fn bytes_present(model_dir: &Path, sha: &str, file: &RepoFile, replace: bool
 }
 
 impl Fetch<'_> {
-    /// Download `file` into place. `done` follows how much of it is on disk.
-    pub async fn run(&self, file: &RepoFile, done: &Arc<AtomicU64>) -> Result<(), Stop> {
+    /// Download `file` into place. `progress` follows how much of it is on disk.
+    pub async fn run(&self, file: &RepoFile, progress: &Arc<Progress>) -> Result<(), Stop> {
         let path = part_path(self.model_dir, self.sha, file);
-        let mut part = self.open_part(path, file, done).await?;
+        let mut part = self.open_part(path, file, progress).await?;
         let mut failures = 0;
         let mut started_over = false;
 
@@ -144,9 +195,9 @@ impl Fetch<'_> {
         }
     }
 
-    async fn open_part(&self, path: PathBuf, file: &RepoFile, done: &Arc<AtomicU64>) -> Result<Part, Stop> {
-        let (owned, done, cancel) = (file.clone(), done.clone(), self.cancel.clone());
-        tokio::task::spawn_blocking(move || Part::open(&path, &owned, done, &cancel))
+    async fn open_part(&self, path: PathBuf, file: &RepoFile, progress: &Arc<Progress>) -> Result<Part, Stop> {
+        let (owned, progress, cancel) = (file.clone(), progress.clone(), self.cancel.clone());
+        tokio::task::spawn_blocking(move || Part::open(&path, &owned, progress, &cancel))
             .await
             .map_err(|e| Stop::failed(format!("Internal error: {e}")))?
             .map_err(|e| if self.cancel.is_cancelled() { Stop::Cancelled } else { write_failed(file, &e) })
@@ -179,8 +230,15 @@ impl Fetch<'_> {
                 }
                 Ok(Some(chunk)) => {
                     remaining -= chunk.len() as u64;
+                    let wait = self.limiter.wait_after(chunk.len(), Instant::now());
                     if chunks.send(chunk).await.is_err() {
                         break Ok(()); // the writer failed; its error is collected below
+                    }
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {}
+                            () = self.cancel.cancelled() => break Err(Trouble::Stop(Stop::Cancelled)),
+                        }
                     }
                 }
                 Ok(None) if remaining == 0 => break Ok(()),
@@ -263,11 +321,11 @@ struct Part {
     size: u64,
     checksum: Option<Checksum>,
     hasher: Hasher,
-    done: Arc<AtomicU64>,
+    progress: Arc<Progress>,
 }
 
 impl Part {
-    fn open(path: &Path, file: &RepoFile, done: Arc<AtomicU64>, cancel: &CancellationToken) -> io::Result<Self> {
+    fn open(path: &Path, file: &RepoFile, progress: Arc<Progress>, cancel: &CancellationToken) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -279,13 +337,13 @@ impl Part {
             size: file.size,
             checksum: file.checksum.clone(),
             hasher: Hasher::new(file.checksum.as_ref(), file.size),
-            done,
+            progress,
         };
         if part.len > part.size {
             part.clear()?;
         }
         hash_file(&mut part.file, &mut part.hasher, cancel, |_| {})?;
-        part.done.store(part.len, Relaxed);
+        part.progress.bytes.store(part.len, Relaxed);
         Ok(part)
     }
 
@@ -294,7 +352,8 @@ impl Part {
         self.file.rewind()?;
         self.len = 0;
         self.hasher = Hasher::new(self.checksum.as_ref(), self.size);
-        self.done.store(0, Relaxed);
+        self.progress.bytes.store(0, Relaxed);
+        self.progress.restarts.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -304,7 +363,7 @@ impl Part {
             self.file.write_all(chunk)?;
             self.hasher.update(chunk);
             self.len += chunk.len() as u64;
-            self.done.store(self.len, Relaxed);
+            self.progress.bytes.store(self.len, Relaxed);
         }
         Ok(self)
     }
@@ -370,5 +429,21 @@ fn hash_file(
                 progress(n as u64);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_speed_limit_is_shared() {
+        let limiter = Limiter::new(Some(1000));
+        let now = Instant::now();
+        assert_eq!(limiter.wait_after(500, now).as_millis(), 500);
+        assert_eq!(limiter.wait_after(500, now).as_millis(), 1000, "another file waits for the first");
+        let later = now + Duration::from_secs(10);
+        assert_eq!(limiter.wait_after(100, later).as_millis(), 100, "idle time isn't saved up");
+        assert!(Limiter::new(None).wait_after(1 << 30, now).is_zero());
     }
 }

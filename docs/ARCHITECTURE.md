@@ -24,6 +24,9 @@ src/
 ├── versions.rs    old versions: keep, restore, delete, pin
 ├── upstream.rs    the daily question to Hugging Face: updates, renames, removed models
 ├── mirror.rs      Hoard as a Hugging Face for other programs
+├── demand.rs      models other programs ask for that aren't here yet (FETCH_MISSING)
+├── routine.rs     acting on what the daily question brought up: automatic updates, messages
+├── notify.rs      messages to ntfy, Discord, Slack or a webhook
 ├── claims.rs      one download, check or delete per model at a time
 ├── checksum.rs    SHA-256 and git blob ids
 ├── selection.rs   which files a selection covers
@@ -143,11 +146,25 @@ When an update starts, `versions.rs` first keeps the current version as `.hoard-
 - **Missing checksums.** Folders added by hand get a made-up commit and file ids, based on names, sizes and modification times. They change when the files do.
 - **Password.** Clients send it as HTTP Basic auth, from the address. A Hugging Face token (`Bearer`) is never accepted, and isn't counted as a wrong guess either.
 
+### Fetch on demand
+
+With `FETCH_MISSING=true`, `mirror.rs` turns to `demand.rs` for whatever isn't on the shelf.
+
+- **Lists come from Hugging Face** and are remembered for five minutes. Only a `GET` of a file downloads something. When Hugging Face can't be reached, Hoard answers from the shelf as if the setting were off.
+- **Nothing on the shelf is replaced.** Missing files of a model come from the commit that's there.
+- **Commits.** Clients first ask what `main` is, then for files at that commit. Hoard checks whether a commit is the newest of `main`; if so, the model follows `main`, otherwise it's pinned.
+- **One growing download.** Clients ask for several files at once. The first starts a job, the rest join it. The job stays open for five seconds after its last file, in case more follow. It doesn't wait for a slot, and files someone is waiting for don't count towards the four at a time, since a program would give up in the queue.
+- **Reading along.** Clients hang up after about ten seconds of silence, so the answer is read from the `.part` file while it grows. The last byte is held back until the checksum is right. If the data turns out to be damaged, the connection breaks, and the client asks again.
+- **A finished model stays finished** while a file is added this way, so what's there keeps working even if the new file never arrives.
+- **Browsers are refused.** This is the one place where a `GET` changes something, so another website could trigger it with an image tag. Browsers can't hide that they're browsers in such a request, so anything that calls itself Mozilla only gets what's on the shelf.
+
 ## Watching Hugging Face
 
 `upstream.rs` asks about every model once per `CHECK_EVERY_HOURS`, one per second, starting a minute after launch at the earliest. Only repo ids and branch names are sent, with your token if there is one, like any other request to Hugging Face. The answers are kept in `/config/upstream.json`.
 
 A model counts as gone only if Hugging Face itself says it has no such repo. It gives the same answer for deleted and private repos, so Hoard can't tell which. Outages, rate limits, rejected tokens and answers from something in between (a proxy, a login page) change nothing. If the model comes back, the tag goes away.
+
+After each round, `routine.rs` updates the models that have `auto_update` in their `.hoard.json` and sends one message about the rest. `upstream.json` notes what was reported, so nobody hears the same thing twice. An automatic update that can't start or breaks off is tried again after the next round, unless someone stopped it.
 
 Hugging Face redirects renamed repos. The model stays in its folder, and the next update writes down the new name.
 
@@ -170,7 +187,7 @@ A token saved from the UI is checked for format, then with Hugging Face (`whoami
 1. **Security headers:** a Content Security Policy that allows scripts, styles, fonts and requests only from Hoard itself and nothing inline, `frame-ancestors 'none'` against clickjacking, `nosniff`, and `no-referrer`.
 2. **Host check:** the `Host` header must be an IP address, `localhost`, a single-word name, a local suffix (`.local`, `.lan`, `.home.arpa`, `.internal`…), or match `ALLOWED_HOSTS`. Otherwise the answer is `421`. This blocks DNS rebinding, where a website points its own domain at your server to reach Hoard from inside your browser.
 3. **Password:** with `APP_PASSWORD` set, every request except `/healthz` needs HTTP Basic auth. The comparison takes the same time whether the password is right or wrong. After 10 wrong passwords in 15 minutes, that address gets `429` until the window passes. Behind a reverse proxy every request comes from the proxy's address, so list the proxy in `TRUSTED_PROXIES`: for requests from it, the address is the last `X-Forwarded-For` entry that isn't a trusted proxy. Headers from anyone else are ignored, so they can't dodge the lockout with made-up addresses.
-4. **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers.
+4. **CSRF:** `POST`/`PUT`/`DELETE` under `/api/` need `X-Requested-With: hoard`. Browsers can't add that header to a cross-site request without a CORS preflight, which Hoard never answers. Fetch on demand, the only `GET` that changes something, refuses browsers instead.
 5. **Cache headers:** `no-store` for API responses. Built UI files have a hash in their name and are kept forever; the page itself is checked every time, so an update shows up at once.
 
 Folder names from URLs go through `storage::model_dir()`, and file paths from Hugging Face through `storage::is_safe_path()`, so nothing can reach outside `MODELS_DIR`.

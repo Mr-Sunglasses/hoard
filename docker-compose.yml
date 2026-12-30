@@ -2,7 +2,7 @@ services:
   hoard:
     build: .
     # Or run a published release instead of building it here (see docs/DEPLOYMENT.md):
-    # image: ghcr.io/mr-sunglasses/hoard:1
+    # image: ghcr.io/homelabshq/hoard:1
     container_name: hoard
     restart: unless-stopped
     # Run as your NAS user so the downloaded files are owned by you, not root.
@@ -25,6 +25,9 @@ services:
       - MIN_FREE_GB=${MIN_FREE_GB:-2}
       - KEEP_VERSIONS=${KEEP_VERSIONS:-all}
       - CHECK_EVERY_HOURS=${CHECK_EVERY_HOURS:-24}
+      - FETCH_MISSING=${FETCH_MISSING:-false}
+      - MAX_SPEED_MB=${MAX_SPEED_MB:-0}
+      - NOTIFY_URL=${NOTIFY_URL:-}
 
     # Hardening: nothing in the container can be changed except the two volumes,
     # no Linux capabilities, and no way to gain privileges.

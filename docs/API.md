@@ -22,8 +22,10 @@ The web UI uses this JSON API, and scripts can too.
 | `POST /api/library/{name}/versions/{sha}/restore` | Make an old version the current one |
 | `PUT /api/library/{name}/versions/{sha}` | Pin a version, or write a note on it |
 | `DELETE /api/library/{name}/versions/{sha}` | Delete an old version |
+| `PUT /api/library/{name}` | Turn automatic updates on or off |
 | `DELETE /api/library/{name}` | Delete a model from disk |
 | `GET` · `PUT` · `DELETE /api/settings/token` | Hugging Face token |
+| `GET` · `POST /api/settings/notifications` | Where notifications go, and a test message |
 | `GET /healthz` | Health check, needs no password |
 
 **Rules for every request:**
@@ -94,10 +96,11 @@ Errors: `400` if no files match, `409` if this repo is already downloading, its 
    "revision": "main", "sha": "5f91d94...", "include": ["..."],
    "file_count": 5, "total_bytes": 3413593, "needed_bytes": 3413593, "done_bytes": 1200000,
    "status": "downloading", "attempt": 1, "retry_at": null, "error": null,
-   "started_at": "2026-11-12T16:03:39+00:00", "finished_at": null, "pinned": false }]
+   "started_at": "2026-11-12T16:03:39+00:00", "finished_at": null, "pinned": false,
+   "demand": false }]
 ```
 
-`status` is `queued`, `downloading`, `retrying`, `done`, `cancelled` or `error`. While `retrying`, `error` holds the reason and `retry_at` the time of the next try. `needed_bytes` is what wasn't on disk yet. `done_bytes` includes what was, so a resumed download doesn't start at zero. The list survives restarts.
+`status` is `queued`, `downloading`, `retrying`, `done`, `cancelled` or `error`. While `retrying`, `error` holds the reason and `retry_at` the time of the next try. `needed_bytes` is what wasn't on disk yet. `done_bytes` includes what was, so a resumed download doesn't start at zero. `demand` marks a download another program asked for (`FETCH_MISSING`); it can take on more files while it runs, and there's one per model in the list. The list survives restarts.
 
 **`DELETE /api/downloads/{id}`** stops or unqueues a download, and answers once it has stopped. Starting it again resumes. **`POST /api/downloads/clear`** removes every job that isn't running.
 
@@ -109,7 +112,7 @@ Errors: `400` if no files match, `409` if this repo is already downloading, its 
 { "models_dir": "/models",
   "disk": { "total": 494384795648, "used": 417989922816, "free": 76394872832, "reserve": 2147483648 },
   "problems": [],
-  "keep_versions": null,
+  "keep_versions": null, "fetch_missing": false, "checks_daily": true,
   "models": [{ "name": "org__name", "repo_id": "org/name",
                "managed": true, "incomplete": false, "downloading": false, "pickle": false,
                "size": 272629760, "partial_bytes": 0, "file_count": 12, "formats": ["safetensors"],
@@ -122,7 +125,8 @@ Errors: `400` if no files match, `409` if this repo is already downloading, its 
 - `managed` is false for folders added by hand. Those have only the disk fields.
 - `incomplete` means the last download didn't finish. Call `update` to finish it. `partial_bytes` is the space its partly downloaded files take.
 - `pinned` and `note` are there if the current version has them. A pinned model can still have `update_available`, but `update` is refused.
-- `keep_versions` is the `KEEP_VERSIONS` setting; `null` means all.
+- `auto_update` is true for a model that updates by itself.
+- `keep_versions` is the `KEEP_VERSIONS` setting; `null` means all. `fetch_missing` is `FETCH_MISSING`. `checks_daily` is false if `CHECK_EVERY_HOURS` is `0`.
 - `version_bytes` is the space old versions take on top of `size`.
 - `upstream` is what Hugging Face last said, or `null` before the first check. `gone_since` is when it first said it doesn't have the model (deleted, taken down or private), `moved_to` the new id of a renamed one.
 - `problems` lists setup errors, such as a folder the server can't write to.
@@ -144,13 +148,14 @@ Errors: `400` if no files match, `409` if this repo is already downloading, its 
 - **`POST /api/library/{name}/versions/{sha}/restore`**: swaps it with the current version, without internet.
 - **`PUT /api/library/{name}/versions/{sha}`** with `{ "pinned": true, "note": "works with my LoRA" }`, or only one of them. `{sha}` can be the current version too. An empty note removes it; the limit is 200 characters. `409` while the model is downloading or being checked.
 - **`DELETE /api/library/{name}/versions/{sha}`** deletes it, pinned or not. Like `restore`, it returns `409` while the model is downloading or being checked.
+- **`PUT /api/library/{name}`** with `{ "auto_update": true }` lets the model update by itself after each regular check, or stops that with `false`. `409` if it's pinned, downloading or being checked. Pinning a model or going back to an old version turns it off.
 - **`DELETE /api/library/{name}`**: deletes the model and its old versions. `409` while the model is downloading, queued or being checked. For a symlink, only the link is removed.
 
 `check`, `update`, `verify` and `repair` return `400` for folders added by hand.
 
 ## Hugging Face compatible
 
-With `HF_ENDPOINT` set to Hoard's address, Hugging Face clients load models from the shelf ([README](../README.md#using-hoard)). These answer in Hugging Face's own format, without asking it:
+With `HF_ENDPOINT` set to Hoard's address, Hugging Face clients load models from the shelf ([README](../README.md#using-hoard)). These answer in Hugging Face's own format, without asking it (unless `FETCH_MISSING` is on, see below):
 
 | Endpoint | What it returns |
 |---|---|
@@ -160,6 +165,25 @@ With `HF_ENDPOINT` set to Hoard's address, Hugging Face clients load models from
 | `GET` · `HEAD /{repo}/resolve/{revision}/{path}` | One file. Supports `Range`, so downloads can resume |
 
 `{revision}` is the branch the model follows, or the commit of the current or an old version (at least 7 characters of it). While a model is being updated, its branch means the version before. Anything that isn't there is a `404` with `X-Error-Code: RepoNotFound`, `RevisionNotFound` or `EntryNotFound`, and errors look like `{"error": "message"}`.
+
+With `FETCH_MISSING=true`, lists show every file the repo has on Hugging Face, and asking for a file that isn't on the shelf downloads it. The answer starts right away and follows the download. The last byte is held back until the checksum is right, so a damaged file never looks complete. Good to know:
+
+- A model on the shelf stays at its version: missing files come from the same commit, and other revisions are still refused. Folders added by hand are left alone.
+- For a new model, any branch, tag or commit works. A commit that isn't the newest one of `main` gets pinned.
+- `403` also means that someone stopped this download in Hoard. Resume it there, or clear it from the list. `503` means the model is busy or Hugging Face can't be reached, and `507` that the disk is too full.
+- Requests from web browsers never start a download, so other websites can't either.
+
+## Notifications
+
+**`GET /api/settings/notifications`** returns `{ "service": "ntfy", "host": "ntfy.sh" }`, with `null` for both if `NOTIFY_URL` isn't set. `service` is `ntfy`, `discord`, `slack` or `webhook`. The full address is never returned. **`POST`** sends a test message: `400` if there's no address, `502` if it didn't work.
+
+A webhook gets a `POST` with this JSON:
+
+```json
+{ "event": "update_available", "message": "Update available for org/name", "repos": ["org/name"] }
+```
+
+`event` is `downloaded`, `updated`, `failed`, `update_available`, `gone` or `test`. A message that can't be delivered is tried three times.
 
 ## Token
 

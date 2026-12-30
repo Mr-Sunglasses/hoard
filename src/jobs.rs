@@ -10,19 +10,20 @@
 //!        error / cancelled
 //! ```
 //!
-//! At most MAX_PARALLEL_DOWNLOADS run at once; the rest wait in order. The list is saved to
+//! At most MAX_PARALLEL_DOWNLOADS run at once; the rest wait in order. Downloads other programs are
+//! waiting for (see demand.rs) don't stand in line, and take on more files while they run. The list is saved to
 //! CONFIG_DIR/jobs.json, and unfinished downloads continue by themselves after a restart.
 //! While a download is unfinished, the model's `.hoard.json` says `"incomplete": true`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -30,17 +31,18 @@ use std::{
 
 use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     claims::{Claim, Claims, Use},
     config::Config,
-    download::{self, Fetch, Stop},
+    download::{self, Fetch, Limiter, Progress, Stop},
     error::{Error, Result, blocking},
     hub::{Hub, ModelInfo, RepoFile},
+    notify::Notifier,
     selection,
     storage::{self, FileRecord, Meta, Shelf, human},
     verify::Checks,
@@ -53,6 +55,9 @@ const FILE_WORKERS: usize = 4;
 const RETRY_WAITS: [u32; 3] = [15, 60, 300];
 /// Finished jobs kept in the list.
 const HISTORY_LIMIT: usize = 50;
+/// A program asks for a model's files one after another, so a download made for one stays open this
+/// long for the next file. In units of `Config::retry_delay` (seconds).
+const LINGER: u32 = 5;
 /// How often finished files are noted in `.hoard.json` while a download runs.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// How often to look whether something else is filling the disk.
@@ -72,16 +77,16 @@ pub enum Status {
 }
 
 impl Status {
-    fn is_active(self) -> bool {
+    pub fn is_active(self) -> bool {
         matches!(self, Self::Queued | Self::Downloading | Self::Retrying)
     }
 }
 
 #[derive(Clone, Debug)]
-struct State {
-    status: Status,
+pub struct State {
+    pub status: Status,
     attempt: u32,
-    error: Option<String>,
+    pub error: Option<String>,
     retry_at: Option<String>,
     finished_at: Option<String>,
 }
@@ -92,17 +97,63 @@ pub struct Job {
     /// What becomes `.hoard.json`, as planned when the job was made.
     meta: Meta,
     sha: String,
-    files: Vec<RepoFile>,
+    items: Mutex<Items>,
+    /// There are new items, or more urgent ones.
+    grown: Notify,
     /// Files to fetch anew even if they look right (Repair).
     again: Vec<String>,
-    file_count: usize,
-    total_bytes: u64,
-    needed_bytes: u64,
-    /// Bytes on disk, per file.
-    done: Vec<Arc<AtomicU64>>,
+    /// Another program asked for it.
+    demand: bool,
+    /// It takes the place of an earlier version.
+    is_update: bool,
     started_at: String,
     state: watch::Sender<State>,
     cancel: CancellationToken,
+}
+
+/// The files of a job.
+#[derive(Default)]
+struct Items {
+    list: Vec<Item>,
+    /// The selection they came from.
+    include: Option<Vec<String>>,
+    /// Someone is waiting for these, by index.
+    urgent: HashSet<usize>,
+    /// Too late to add more.
+    closed: bool,
+    // Kept apart from the list, which a finished job no longer has after a restart.
+    file_count: usize,
+    total_bytes: u64,
+    needed_bytes: u64,
+    done_before: u64,
+}
+
+#[derive(Clone)]
+struct Item {
+    file: RepoFile,
+    progress: Arc<Progress>,
+}
+
+impl Items {
+    fn done_bytes(&self) -> u64 {
+        self.done_before + self.list.iter().map(|item| item.progress.bytes.load(Relaxed)).sum::<u64>()
+    }
+
+    /// What to fetch next. If there's no room, only something urgent.
+    fn next(&self, started: &HashSet<usize>, room: bool) -> Option<usize> {
+        let urgent = self.urgent.iter().copied().filter(|i| !started.contains(i)).min();
+        urgent.or_else(|| (0..self.list.len()).filter(|_| room).find(|i| !started.contains(i)))
+    }
+}
+
+/// A file that's on its way, for whoever wants to read it meanwhile.
+pub struct Coming {
+    pub file: RepoFile,
+    pub progress: Arc<Progress>,
+    pub state: watch::Receiver<State>,
+    /// Where its data goes first, and where it ends up.
+    pub part: PathBuf,
+    pub target: PathBuf,
 }
 
 /// A job as the API shows it.
@@ -127,6 +178,9 @@ pub struct JobView {
     /// Stays at `sha`, so resuming it must too.
     #[serde(default)]
     pinned: bool,
+    /// Another program asked for it.
+    #[serde(default)]
+    demand: bool,
 }
 
 /// A job in jobs.json. The extra fields are only needed to continue it.
@@ -154,28 +208,34 @@ impl Job {
         self.state.send_modify(change);
     }
 
-    fn done_bytes(&self) -> u64 {
-        self.done.iter().map(|d| d.load(Relaxed)).sum()
-    }
-
     /// Bytes this job may still write.
     fn remaining(&self) -> u64 {
-        self.total_bytes.saturating_sub(self.done_bytes())
+        let items = self.items.lock().unwrap();
+        items.total_bytes.saturating_sub(items.done_bytes())
+    }
+
+    fn files(&self) -> Vec<RepoFile> {
+        self.items.lock().unwrap().list.iter().map(|item| item.file.clone()).collect()
+    }
+
+    fn include(&self) -> Option<Vec<String>> {
+        self.items.lock().unwrap().include.clone()
     }
 
     fn view(&self) -> JobView {
         let state = self.state.borrow().clone();
+        let items = self.items.lock().unwrap();
         JobView {
             id: self.id.clone(),
             repo_id: self.meta.repo_id.clone(),
             name: self.name.clone(),
             revision: self.meta.revision.clone(),
             sha: self.sha.clone(),
-            include: self.meta.include.clone(),
-            file_count: self.file_count,
-            total_bytes: self.total_bytes,
-            needed_bytes: self.needed_bytes,
-            done_bytes: self.done_bytes(),
+            include: items.include.clone(),
+            file_count: items.file_count,
+            total_bytes: items.total_bytes,
+            needed_bytes: items.needed_bytes,
+            done_bytes: items.done_bytes(),
             status: state.status,
             attempt: state.attempt,
             error: state.error,
@@ -183,13 +243,14 @@ impl Job {
             started_at: self.started_at.clone(),
             finished_at: state.finished_at,
             pinned: self.meta.pinned,
+            demand: self.demand,
         }
     }
 
     fn saved(&self) -> SavedJob {
         let unfinished = self.status().is_active().then(|| Unfinished {
-            meta: self.meta.clone(),
-            files: self.files.clone(),
+            meta: Meta { include: self.include(), ..self.meta.clone() },
+            files: self.files(),
             again: self.again.clone(),
         });
         SavedJob { view: self.view(), unfinished }
@@ -221,6 +282,8 @@ pub struct Request<'a> {
     pub keep: Option<bool>,
     /// Files to fetch anew. The old ones stay until their replacements are verified.
     pub again: Vec<String>,
+    /// Another program asked for it.
+    pub demand: bool,
 }
 
 /// What an update would do.
@@ -254,6 +317,10 @@ pub struct Jobs {
     shelf: Arc<Shelf>,
     checks: Arc<Checks>,
     claims: Claims,
+    notifier: Arc<Notifier>,
+    limiter: Limiter,
+    /// Programs ask for several files at once. One by one, they end up in the same job.
+    demands: tokio::sync::Mutex<()>,
     /// Oldest first.
     list: Mutex<Vec<Arc<Job>>>,
     slots: Arc<Semaphore>,
@@ -272,9 +339,13 @@ impl Jobs {
         shelf: Arc<Shelf>,
         checks: Arc<Checks>,
         claims: Claims,
+        notifier: Arc<Notifier>,
         closing: CancellationToken,
     ) -> Self {
         Self {
+            notifier,
+            limiter: Limiter::new(config.max_speed),
+            demands: Default::default(),
             hub,
             shelf,
             checks,
@@ -318,6 +389,10 @@ impl Jobs {
             return Err(Error::bad_request("No files selected"));
         }
         let info = self.hub.model_info(request.repo_id, request.commit.unwrap_or(request.revision)).await?;
+        self.start_with(info, request).await
+    }
+
+    async fn start_with(self: &Arc<Self>, info: ModelInfo, request: Request<'_>) -> Result<JobView> {
         let name = match request.folder {
             Some(folder) => folder.to_owned(),
             None => {
@@ -335,13 +410,119 @@ impl Jobs {
         {
             let mut list = self.list.lock().unwrap();
             let pending = list.iter().filter(|j| j.status().is_active()).map(|j| j.remaining()).sum();
-            check_space(job.needed_bytes, pending, free, self.config.min_free_bytes)?;
+            let needed = job.items.lock().unwrap().needed_bytes;
+            check_space(needed, pending, free, self.config.min_free_bytes)?;
+            if job.demand {
+                // One line per model, however often a program comes back for more.
+                list.retain(|j| !j.demand || j.name != job.name);
+            }
             list.push(job.clone());
         }
         self.checks.forget(&job.name);
         self.launch(job.clone(), claim).await;
         self.save();
         Ok(job.view())
+    }
+
+    /// Another program needs a file that isn't on the shelf: fetch it, along with whatever else is
+    /// being downloaded of this model.
+    pub async fn demand(
+        self: &Arc<Self>,
+        info: &ModelInfo,
+        branch: &str,
+        pinned: bool,
+        file: &RepoFile,
+    ) -> Result<Coming> {
+        let _one_by_one = self.demands.lock().await;
+        let (shelf, id) = (self.shelf.clone(), info.id.clone());
+        let name = blocking(move || Ok(shelf.folder_of(&id))).await?;
+        let busy = || Error::conflict(format!("{} is being changed on this Hoard. Try again later.", info.id));
+        let mut started = false;
+        // Start, then join. The first round may find a job that's just ending.
+        for _ in 0..4 {
+            let last = self.list.lock().unwrap().iter().rev().find(|j| j.name == name).cloned();
+            match last {
+                Some(job) if job.status().is_active() => {
+                    if job.sha != info.sha {
+                        return Err(busy());
+                    }
+                    if let Some(progress) = self.grow(&job, file).await? {
+                        let dir = self.config.models_dir.join(&name);
+                        return Ok(Coming {
+                            part: download::part_path(&dir, &job.sha, file),
+                            target: dir.join(&file.path),
+                            file: file.clone(),
+                            progress,
+                            state: job.state.subscribe(),
+                        });
+                    }
+                    let mut state = job.state.subscribe();
+                    let _ = tokio::time::timeout(STOP_WAIT, state.wait_for(|s| !s.status.is_active())).await;
+                }
+                // Programs try again by themselves, which would make Stop useless.
+                Some(job) if job.status() == Status::Cancelled && job.sha == info.sha => {
+                    return Err(Error::new(
+                        StatusCode::FORBIDDEN,
+                        format!("Someone stopped the download of {} on this Hoard. Resume it there first.", info.id),
+                    ));
+                }
+                Some(job) if started => {
+                    let error = job.state.borrow().error.clone();
+                    return Err(error.map_or_else(busy, Error::internal));
+                }
+                _ => {
+                    let request = Request {
+                        repo_id: &info.id,
+                        revision: branch,
+                        include: Some(vec![file.path.clone()]),
+                        commit: Some(&info.sha),
+                        pinned,
+                        demand: true,
+                        ..Request::default()
+                    };
+                    self.start_with(info.clone(), request).await?;
+                    started = true;
+                }
+            }
+        }
+        Err(busy())
+    }
+
+    /// Make sure a running job gets this file, and soon. None if the job is about to end.
+    async fn grow(self: &Arc<Self>, job: &Arc<Job>, file: &RepoFile) -> Result<Option<Arc<Progress>>> {
+        let shelf = self.shelf.clone();
+        let free = blocking(move || shelf.disk()).await?.free;
+        let progress = {
+            let list = self.list.lock().unwrap();
+            let pending = list.iter().filter(|j| j.status().is_active()).map(|j| j.remaining()).sum();
+            let mut items = job.items.lock().unwrap();
+            if items.closed {
+                return Ok(None);
+            }
+            let index = match items.list.iter().position(|item| item.file.path == file.path) {
+                Some(index) => index,
+                None => {
+                    check_space(file.size, pending, free, self.config.min_free_bytes)?;
+                    items.list.push(Item { file: file.clone(), progress: Arc::default() });
+                    items.include = selection::merge(items.include.as_deref(), Some(std::slice::from_ref(&file.path)));
+                    items.file_count += 1;
+                    items.total_bytes += file.size;
+                    items.needed_bytes += file.size;
+                    items.list.len() - 1
+                }
+            };
+            items.urgent.insert(index);
+            items.list[index].progress.clone()
+        };
+        job.grown.notify_one();
+        self.save();
+        Ok(Some(progress))
+    }
+
+    /// Did the last download of this model end in an error, rather than because someone stopped it?
+    pub fn has_failed(&self, name: &str) -> bool {
+        let list = self.list.lock().unwrap();
+        list.iter().rev().find(|j| j.name == name).is_some_and(|j| j.status() == Status::Error)
     }
 
     /// What updating a model on the shelf would change. Downloads nothing.
@@ -358,8 +539,8 @@ impl Jobs {
 
     /// Get in line for a slot, and run the job in the background once it's its turn.
     async fn launch(self: &Arc<Self>, job: Arc<Job>, claim: Claim) {
-        let turn = Turn::take(self.slots.clone()).await;
-        if matches!(turn, Turn::Now(_)) {
+        let turn = if job.demand { Turn::Free } else { Turn::take(self.slots.clone()).await };
+        if !matches!(turn, Turn::Later(_)) {
             job.set(|s| s.status = Status::Downloading);
         }
         let jobs = self.clone();
@@ -375,17 +556,35 @@ impl Jobs {
                 Ok(Err(Stop::Failed { message, .. })) => (Status::Error, Some(message)),
                 Err(crash) => (Status::Error, Some(format!("Internal error: {crash}"))),
             };
+            job.items.lock().unwrap().closed = true;
             jobs.shelf.forget(&job.name);
             drop(claim); // before the new status, so whoever sees it can act on the folder
             if jobs.closing.is_cancelled() && status != Status::Done {
                 return;
             }
             tracing::info!("{}: {status:?} {}", job.meta.repo_id, error.as_deref().unwrap_or(""));
+            jobs.tell(&job, status, error.as_deref());
             job.set(|s| {
                 *s = State { status, attempt: s.attempt, error, retry_at: None, finished_at: Some(now()) };
             });
             jobs.save();
         });
+    }
+
+    /// Notify whoever asked to be. Someone who presses Stop knows, and so does a waiting program.
+    fn tell(&self, job: &Job, status: Status, error: Option<&str>) {
+        let repo = &job.meta.repo_id;
+        let size = human(job.items.lock().unwrap().total_bytes);
+        let (event, message) = match status {
+            _ if job.demand => return,
+            Status::Done if job.is_update => {
+                ("updated", format!("Updated {repo} to version {} ({size})", job.sha.get(..7).unwrap_or(&job.sha)))
+            }
+            Status::Done => ("downloaded", format!("Downloaded {repo} ({size})")),
+            Status::Error => ("failed", format!("The download of {repo} failed: {}", error.unwrap_or("unknown error"))),
+            _ => return,
+        };
+        self.notifier.send(event, message, std::slice::from_ref(repo));
     }
 
     // ---------- running ----------
@@ -400,7 +599,7 @@ impl Jobs {
             let (jobs, job) = (self.clone(), job.clone());
             blocking(move || Run::begin(jobs, job)).await.map_err(|e| Stop::failed(e.message))?
         };
-        tracing::info!("{}: downloading {} files at {}", job.meta.repo_id, job.file_count, job.sha);
+        tracing::info!("{}: downloading {} files at {}", job.meta.repo_id, job.files().len(), job.sha);
 
         let mut waits = RETRY_WAITS.iter();
         let result = loop {
@@ -521,8 +720,9 @@ impl Jobs {
         }
         let Ok(claim) = self.claims.claim(&view.name, Use::Download) else { return };
         tracing::info!("Continuing the download of {}", view.repo_id);
-        let mut job = Job::restored(view, Some(unfinished), State { status: Status::Queued, error: None, ..state });
-        job.done = present(&dir, &job.sha, &job.files, &job.again);
+        let job = Job::restored(view, Some(unfinished), State { status: Status::Queued, error: None, ..state });
+        let (files, include) = (job.files(), job.meta.include.clone());
+        *job.items.lock().unwrap() = Items::plan(&dir, &job.sha, files, include, &job.again);
         let job = Arc::new(job);
         self.list.lock().unwrap().push(job.clone());
         self.launch(job, claim).await;
@@ -553,17 +753,25 @@ impl Job {
             files: Vec::new(),
             again: Vec::new(),
         });
+        let items = Items {
+            list: files.into_iter().map(|file| Item { file, progress: Arc::default() }).collect(),
+            include: meta.include.clone(),
+            file_count: view.file_count,
+            total_bytes: view.total_bytes,
+            needed_bytes: view.needed_bytes,
+            done_before: view.done_bytes,
+            ..Items::default()
+        };
         Self {
             id: view.id,
             name: view.name,
             meta,
             sha: view.sha,
-            files,
+            items: Mutex::new(items),
+            grown: Notify::new(),
             again,
-            file_count: view.file_count,
-            total_bytes: view.total_bytes,
-            needed_bytes: view.needed_bytes,
-            done: vec![Arc::new(AtomicU64::new(view.done_bytes))],
+            demand: view.demand,
+            is_update: false,
             started_at: view.started_at,
             state: watch::Sender::new(state),
             cancel: CancellationToken::new(),
@@ -577,6 +785,8 @@ type Permit = Result<OwnedSemaphorePermit, AcquireError>;
 
 /// A place in line for a download slot.
 enum Turn {
+    /// It needs no slot.
+    Free,
     Now(Permit),
     Later(Pin<Box<dyn Future<Output = Permit> + Send>>),
 }
@@ -592,10 +802,11 @@ impl Turn {
         }
     }
 
-    async fn wait(self) -> Permit {
+    async fn wait(self) -> Result<Option<OwnedSemaphorePermit>, AcquireError> {
         match self {
-            Self::Now(permit) => permit,
-            Self::Later(turn) => turn.await,
+            Self::Free => Ok(None),
+            Self::Now(permit) => permit.map(Some),
+            Self::Later(turn) => turn.await.map(Some),
         }
     }
 }
@@ -630,6 +841,7 @@ struct Wish {
     exact_commit: bool,
     pinned: bool,
     keep: Option<bool>,
+    demand: bool,
 }
 
 impl From<Request<'_>> for Wish {
@@ -642,6 +854,7 @@ impl From<Request<'_>> for Wish {
             exact_commit: request.commit.is_some(),
             pinned: request.pinned,
             keep: request.keep,
+            demand: request.demand,
         }
     }
 }
@@ -653,6 +866,10 @@ fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
         return Err(Error::bad_request("No files in this repo match the selection"));
     }
     let previous = storage::read_meta(dir);
+    // A program asking for a file must not change what's there already.
+    if wish.demand && dir.exists() && previous.as_ref().is_none_or(|m| m.sha.as_ref() != Some(&info.sha)) {
+        return Err(Error::conflict(format!("This Hoard has another version of {}", info.id)));
+    }
     let include = match &previous {
         // "a__b/c" and "a/b__c" would share a folder.
         Some(meta) if meta.repo_id != info.id && !wish.folder_known => {
@@ -674,9 +891,7 @@ fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
         .into_iter()
         .filter(|f| selection::selected(&f.path, include.as_deref()) || selection::always_saved(&f.path))
         .collect();
-    let done = present(dir, &info.sha, &files, &again);
-    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
-    let have: u64 = done.iter().map(|d| d.load(Relaxed)).sum();
+    let items = Items::plan(dir, &info.sha, files, include.clone(), &again);
 
     let old = previous.unwrap_or_default();
     // A pin and a note belong to a version. It may be the current one, or come back from the old ones.
@@ -686,6 +901,7 @@ fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
         versions::list(dir).into_iter().find(|v| v.sha == info.sha).map(|v| (v.meta.pinned, v.meta.note))
     };
     let (pinned, note) = same.unwrap_or_default();
+    let is_update = old.sha.as_ref().is_some_and(|sha| *sha != info.sha);
     let meta = Meta {
         repo_id: info.id,
         revision,
@@ -702,6 +918,7 @@ fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
         pinned: pinned || wish.pinned,
         note,
         keep: wish.keep.or(old.keep.filter(|_| old.incomplete)),
+        auto_update: old.auto_update && !(pinned || wish.pinned),
         files: old.files,
         extra: old.extra,
     };
@@ -710,12 +927,11 @@ fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
         name,
         meta,
         sha: info.sha,
-        file_count: files.len(),
-        files,
+        items: Mutex::new(items),
+        grown: Notify::new(),
         again,
-        total_bytes,
-        needed_bytes: total_bytes - have,
-        done,
+        demand: wish.demand,
+        is_update,
         started_at: now(),
         state: watch::Sender::new(State {
             status: Status::Queued,
@@ -740,12 +956,12 @@ impl Changes {
             added: Vec::new(),
             changed: Vec::new(),
             removed: Vec::new(),
-            download_bytes: job.needed_bytes,
+            download_bytes: job.items.lock().unwrap().needed_bytes,
         };
         if !changes.known {
             return changes;
         }
-        let new = records(&job.files);
+        let new = records(&job.files());
         for (path, record) in &new {
             let before = old.get(path);
             let change = Change { path: path.clone(), size: record.size, old_size: before.map(|r| r.size) };
@@ -761,8 +977,27 @@ impl Changes {
     }
 }
 
+impl Items {
+    fn plan(dir: &Path, sha: &str, files: Vec<RepoFile>, include: Option<Vec<String>>, again: &[String]) -> Self {
+        let have = present(dir, sha, &files, again);
+        let total_bytes = files.iter().map(|f| f.size).sum();
+        Self {
+            include,
+            file_count: files.len(),
+            total_bytes,
+            needed_bytes: total_bytes - have.iter().sum::<u64>(),
+            list: files
+                .into_iter()
+                .zip(have)
+                .map(|(file, bytes)| Item { file, progress: Arc::new(Progress::at(bytes)) })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Bytes already on disk, per file.
-fn present(dir: &Path, sha: &str, files: &[RepoFile], again: &[String]) -> Vec<Arc<AtomicU64>> {
+fn present(dir: &Path, sha: &str, files: &[RepoFile], again: &[String]) -> Vec<u64> {
     let known = storage::read_meta(dir).unwrap_or_default().files;
     let kept = versions::by_content(dir);
     let bytes = |f: &RepoFile| {
@@ -775,7 +1010,7 @@ fn present(dir: &Path, sha: &str, files: &[RepoFile], again: &[String]) -> Vec<A
         let outdated = known.get(&f.path).is_some_and(|r| *r != record);
         download::bytes_present(dir, sha, f, replace || outdated)
     };
-    files.iter().map(|f| Arc::new(AtomicU64::new(bytes(f)))).collect()
+    files.iter().map(bytes).collect()
 }
 
 // ---------- the download itself ----------
@@ -804,16 +1039,22 @@ impl Run {
         let created_dir = !dir.exists();
         let previous = storage::read_meta(&dir);
         let mut meta = job.meta.clone();
+        // A file some program wants on top doesn't make a finished model unfinished, so the files
+        // that are here stay available, whatever happens to the new one.
+        let finished = |old: &Meta| !old.incomplete && !old.files.is_empty() && old.sha == meta.sha;
+        meta.incomplete = !(job.demand && previous.as_ref().is_some_and(finished));
         match &previous {
             // Continuing after a restart: the folder knows best which files are finished.
-            Some(on_disk) if on_disk.incomplete && on_disk.sha == meta.sha => meta.files = on_disk.files.clone(),
+            Some(on_disk) if (on_disk.incomplete || job.demand) && on_disk.sha == meta.sha => {
+                meta.files = on_disk.files.clone();
+            }
             _ => meta.files.retain(|path, _| !job.again.contains(path)),
         }
         let mut kept = None;
         if let Some(old) = previous.as_ref().filter(|old| old.sha != meta.sha) {
             let wanted = old.pinned || meta.keep.unwrap_or(jobs.config.keep_versions != Some(0));
             // Nobody misses a version whose files are all in the new one, unless they marked it.
-            let missed = old.pinned || old.note.is_some() || versions::loses_files(&old.files, &records(&job.files));
+            let missed = old.pinned || old.note.is_some() || versions::loses_files(&old.files, &records(&job.files()));
             if wanted && missed && versions::worth_keeping(old) {
                 kept = Some(versions::keep(&dir, old)?);
             }
@@ -833,16 +1074,30 @@ impl Run {
     async fn fetch_all(&self) -> Result<(), Stop> {
         // Its own token, so one failed file can stop the others without ending the job.
         let cancel = self.job.cancel.child_token();
-        let files = 0..self.job.files.len();
-        let mut work = stream::iter(files.map(|i| self.fetch_one(i, &cancel))).buffer_unordered(FILE_WORKERS);
+        let mut work = FuturesUnordered::new();
+        let mut started = HashSet::new();
         let mut disk_check = tokio::time::interval(DISK_CHECK_EVERY);
+        let linger = if self.job.demand { self.jobs.config.retry_delay * LINGER } else { Duration::ZERO };
+        let mut idle_since = None;
         let stop = loop {
+            while let Some(index) = self.job.items.lock().unwrap().next(&started, work.len() < FILE_WORKERS) {
+                started.insert(index);
+                work.push(self.fetch_one(index, &cancel));
+            }
+            // Kept from round to round: the disk check mustn't start the wait over.
+            idle_since = work.is_empty().then(|| idle_since.unwrap_or_else(Instant::now));
+            let close_at = idle_since.unwrap_or_else(Instant::now) + linger;
             tokio::select! {
-                result = work.next() => match result {
-                    None => return Ok(()),
-                    Some(Ok(())) => {}
-                    Some(Err(stop)) => break stop,
-                },
+                Some(result) = work.next() => if let Err(stop) = result { break stop },
+                () = self.job.grown.notified() => {}
+                () = tokio::time::sleep_until(close_at.into()), if work.is_empty() => {
+                    let mut items = self.job.items.lock().unwrap();
+                    if items.list.len() == started.len() {
+                        items.closed = true;
+                        return Ok(());
+                    }
+                }
+                () = cancel.cancelled() => break Stop::Cancelled,
                 _ = disk_check.tick() => if let Some(stop) = self.disk_filling_up().await { break stop },
             }
         };
@@ -862,7 +1117,7 @@ impl Run {
     }
 
     async fn fetch_one(&self, index: usize, cancel: &CancellationToken) -> Result<(), Stop> {
-        let (file, done) = (&self.job.files[index], &self.job.done[index]);
+        let Item { file, progress } = &self.job.items.lock().unwrap().list[index].clone();
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
@@ -874,14 +1129,15 @@ impl Run {
                 sha: &self.job.sha,
                 model_dir: &self.dir,
                 retry_delay: self.jobs.config.retry_delay,
+                limiter: &self.jobs.limiter,
                 cancel,
             };
-            fetch.run(file, done).await?;
+            fetch.run(file, progress).await?;
         }
         if !have {
             self.changed.store(true, Relaxed);
         }
-        done.store(file.size, Relaxed);
+        progress.finished(file.size);
         self.record(file).await
     }
 
@@ -922,6 +1178,7 @@ impl Run {
             let mut guard = self.meta.lock().unwrap();
             let (meta, saved_at) = &mut *guard;
             meta.files.insert(file.path.clone(), FileRecord::from(file));
+            meta.include = self.job.include();
             if saved_at.elapsed() < SAVE_EVERY {
                 return Ok(());
             }
@@ -939,6 +1196,7 @@ impl Run {
     /// Record how it ended.
     fn wrap_up(self, result: Result<(), Stop>) -> Result<(), Stop> {
         let (mut meta, _) = self.meta.into_inner().unwrap();
+        meta.include = self.job.include();
         let dir = &self.dir;
         let ended = !self.jobs.closing.is_cancelled(); // at shutdown it's only interrupted
         let untouched = ended && !self.changed.load(Relaxed);
@@ -949,7 +1207,7 @@ impl Run {
             meta.incomplete = false;
             meta.mixed = false;
             meta.downloaded_at = Some(now());
-            let files = records(&self.job.files);
+            let files = records(&self.job.files());
             // Files that left the repo go, if an old version holds them or someone chose to replace
             // the old version. Otherwise they stay, but are no longer checked.
             versions::remove_dropped(dir, &meta.files, &files, choice == Some(false));
@@ -963,12 +1221,28 @@ impl Run {
             // Nothing was saved (a gated model, say), so don't leave an empty model on the shelf.
             let _ = fs::remove_dir_all(dir);
             return result;
-        } else if untouched && let Some(previous) = self.previous.filter(|m| !m.incomplete || self.kept.is_some()) {
+        } else if untouched
+            && let Some(previous) = self.previous.clone().filter(|m| !m.incomplete || self.kept.is_some())
+        {
             // The model is still exactly what it was before.
             meta = previous;
             if let Some(kept) = &self.kept {
                 let _ = versions::delete_dir(dir, kept);
             }
+        } else if ended
+            && self.job.demand
+            && !meta.files.is_empty()
+            && self.previous.as_ref().is_none_or(|previous| !previous.incomplete && !previous.files.is_empty())
+        {
+            // The files that made it are fine by themselves, so don't call the model unfinished
+            // because of one some program wanted as well.
+            let missing = |path: &String| !meta.files.contains_key(path);
+            let failed: Vec<_> = self.job.files().into_iter().map(|f| f.path).filter(missing).collect();
+            if let Some(include) = &mut meta.include {
+                include.retain(|path| !failed.contains(path));
+            }
+            meta.incomplete = false;
+            meta.downloaded_at = Some(now());
         }
 
         let saved = storage::write_meta(dir, &meta);

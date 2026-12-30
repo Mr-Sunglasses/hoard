@@ -1,9 +1,11 @@
-<!-- Settings dialog: the Hugging Face token. -->
+<!-- Settings dialog: the Hugging Face token, and notifications. -->
 <script lang="ts">
   import Avatar from "../components/Avatar.svelte";
   import Icon from "../components/Icon.svelte";
   import Loading from "../components/Loading.svelte";
   import Notice from "../components/Notice.svelte";
+  import { api } from "../lib/api.ts";
+  import type { Notifications } from "../lib/types.ts";
   import { token } from "../state/token.svelte.ts";
   import { ui } from "../state/ui.svelte.ts";
 
@@ -18,6 +20,21 @@
 
   $effect(() => { void token.load().then(() => { loading = false; }); });
   $effect(() => field?.focus());
+
+  let notifications = $state.raw<Notifications | null>(null);
+  let testing = $state(false);
+  $effect(() => {
+    api.get<Notifications>("/api/settings/notifications").then((found) => { notifications = found; }, () => {});
+  });
+
+  async function sendTest() {
+    testing = true;
+    await ui.attempt(async () => {
+      await api.post("/api/settings/notifications");
+      ui.toast("Test message sent");
+    });
+    testing = false;
+  }
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
@@ -88,6 +105,24 @@
       </li>
     {/if}
   </ul>
+{/if}
+
+{#if notifications}
+  <h3 class="next">Notifications</h3>
+  {#if notifications.service}
+    <div class="notify">
+      <span>
+        Going to {notifications.service === "webhook" ? "a webhook" : notifications.service} at
+        <span class="mono">{notifications.host}</span>
+      </span>
+      <button class="btn sm" disabled={testing} onclick={sendTest}>Send a test</button>
+    </div>
+  {:else}
+    <p>
+      Hear about finished and failed downloads, updates and models that disappear, on your phone or in a chat: set
+      <span class="mono">NOTIFY_URL</span> on the server.
+    </p>
+  {/if}
 {/if}
 
 {#snippet status()}

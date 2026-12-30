@@ -114,6 +114,9 @@ pub struct Meta {
     /// Someone wants exactly this version: Hoard doesn't replace or delete it by itself.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
+    /// Fetch new versions without asking. Never together with `pinned`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_update: bool,
     /// What someone wrote down about this version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

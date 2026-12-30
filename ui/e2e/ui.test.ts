@@ -315,6 +315,47 @@ test.describe("when things go wrong", () => {
   });
 });
 
+test("a program on another computer fetches a model through Hoard, which then updates by itself", async ({ page, baseURL }) => {
+  const answer = await fetch(`${baseURL}/acme/tiny/resolve/main/config.json`);
+  expect(await answer.text()).toBe("{}");
+  await page.goto("/#downloads");
+  const job = page.locator(".item:visible", { hasText: "tiny" }).first();
+  await expect(job).toContainText("asked for by a program");
+  await expect(job).toContainText("waiting for more files");
+  await expect(job).toContainText("saved", { timeout: 15_000 });
+
+  // The test server doesn't look for updates by itself (CHECK_EVERY_HOURS=0); pretend it does.
+  await tab(page, "Library");
+  const model = row(page, "tiny");
+  await model.getByRole("button", { name: "acme / tiny" }).click();
+  await expect(model.getByLabel("Update by itself")).toBeDisabled();
+  await page.route("**/api/library", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), checks_daily: true } });
+  });
+  await page.reload();
+  await model.getByRole("button", { name: "acme / tiny" }).click();
+  await model.getByLabel("Update by itself").check();
+  await expect(model).toContainText("updates itself");
+  await model.getByLabel("Update by itself").uncheck();
+  await expect(model.getByText("updates itself")).toHaveCount(0);
+
+  await model.getByTitle("Delete", { exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete it" }).click();
+  await expect(model).toHaveCount(0);
+});
+
+test("a test notification", async ({ page }) => {
+  await page.goto("/");
+  await page.getByTitle("Settings").click();
+  const settings = page.getByRole("dialog", { name: "Hugging Face token" });
+  await expect(settings).toContainText("Going to a webhook at 127.0.0.1");
+  await settings.getByRole("button", { name: "Send a test" }).click();
+  await expect(page.getByText("Test message sent")).toBeVisible();
+  const message = await (await fetch(`http://127.0.0.1:${HUB_PORT}/_test/message`)).json();
+  expect(message.event).toBe("test");
+});
+
 test("the theme is remembered, and applied before the page shows", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");

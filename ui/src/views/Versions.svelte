@@ -35,6 +35,11 @@
     busy = false;
   }
 
+  const setAutoUpdate = (on: boolean) => change(
+    () => library.setAutoUpdate(model.name, on),
+    on ? `${model.repo_id} updates by itself from now on` : `${model.repo_id} waits for you to update it`,
+  );
+
   async function restore(version: Version) {
     const confirmed = await ui.ask({
       title: "Go back to this version?",
@@ -73,6 +78,20 @@
       <VersionMarks name={model.name} sha={model.sha} pinned={!!model.pinned} note={model.note ?? null}
                     disabled={model.downloading} />
     </div>
+    {#if !model.pinned}
+      <label class="file-row auto-update">
+        <input type="checkbox" checked={!!model.auto_update} disabled={busy || model.downloading || !library.checksDaily}
+               onchange={(event) => setAutoUpdate(event.currentTarget.checked)}>
+        <span>
+          Update by itself
+          <span class="hint">
+            {#if !library.checksDaily}Hoard doesn't look for updates, because CHECK_EVERY_HOURS is 0
+            {:else if library.keepsVersions}old versions are kept, so this can take more and more space
+            {:else}new versions replace the old one{/if}
+          </span>
+        </span>
+      </label>
+    {/if}
   {/if}
   {#if versions.length}<div class="group-head"><span class="title">Old versions</span></div>{/if}
   {#if error}<div class="hint">{error}</div>{/if}

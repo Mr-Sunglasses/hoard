@@ -34,7 +34,7 @@ async fn main() -> ExitCode {
         tracing::error!("{problem}");
     }
     app.jobs.restore().await;
-    tokio::spawn(app.upstream.clone().watch());
+    tokio::spawn(app.clone().watch());
 
     let service = routes::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::select! {

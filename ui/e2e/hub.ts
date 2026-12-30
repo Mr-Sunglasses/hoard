@@ -28,7 +28,7 @@ const REPOS: Record<string, { files: Record<string, Buffer>; gated?: string; iss
   "acme/gated": { files: { "config.json": text("{}") }, gated: "manual" },
 };
 
-/** Changes the tests make: GET /_test/publish, /_test/remove, /_test/bring-back */
+/** Changes the tests make: GET /_test/publish, /_test/remove, /_test/bring-back. /_test/message is the last notification. */
 const DIARY = "acme/diary";
 /** acme/atlas always has three versions. */
 const ATLAS = "acme/atlas";
@@ -56,6 +56,7 @@ const diary = (day: number) => ({
 REPOS[DIARY] = diary(1);
 let latest = 1;
 let removed = false;
+let message: unknown = null;
 const TEST_ACTIONS: Record<string, () => void> = {
   publish: () => { REPOS[DIARY] = diary(++latest); },
   remove: () => { removed = true; },
@@ -100,6 +101,13 @@ createServer((request, response) => {
   };
 
   const [, action] = url.pathname.match(/^\/_test\/(.+)$/) ?? [];
+  if (action === "message") return json(200, message);
+  if (url.pathname === "/hook/secret") {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => { message = JSON.parse(body); json(200, {}); });
+    return;
+  }
   if (action) {
     TEST_ACTIONS[action]!();
     return json(200, {});

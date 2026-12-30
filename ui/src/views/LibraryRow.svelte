@@ -84,7 +84,7 @@
         {@render tags()}
         {#if model.note}<span class="row-note" title={model.note}>{model.note}</span>{/if}
         {#if model.pipeline_tag}<span>{format.taskName(model.pipeline_tag)}</span>{/if}
-        <span>{model.file_count} files</span>
+        <span>{model.file_count} {model.file_count === 1 ? "file" : "files"}</span>
         {#if model.version_count}
           <span title="The space they take on top of the current version">
             {oldVersions(model.version_count)} (+{format.bytes(model.version_bytes)})
@@ -128,6 +128,7 @@
       ? "There's a newer version on Hugging Face. Unpin this one to update."
       : "Stays at this version until you unpin it"}><Icon name="pin" />pinned</span>
   {/if}
+  {#if model.auto_update}<span class="tag" title="Hoard fetches new versions by itself"><Icon name="refresh" />updates itself</span>{/if}
   {#if model.upstream?.moved_to}
     <span class="tag" title="On Hugging Face it's now called {model.upstream.moved_to}">renamed</span>
   {/if}

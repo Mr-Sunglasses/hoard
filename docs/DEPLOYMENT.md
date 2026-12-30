@@ -25,18 +25,18 @@ There are two ways to get the image. Both use the same `docker-compose.yml` and 
 
 ### Option A: the published image (recommended)
 
-Each release is published to `ghcr.io/mr-sunglasses/hoard` with build provenance and an SBOM.
+Each release is published to `ghcr.io/homelabshq/hoard` with build provenance and an SBOM.
 
 ```bash
 mkdir hoard && cd hoard
-curl -fsSLO https://raw.githubusercontent.com/Mr-Sunglasses/hoard/main/docker-compose.yml
-curl -fsSL  https://raw.githubusercontent.com/Mr-Sunglasses/hoard/main/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/homelabshq/hoard/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/homelabshq/hoard/main/.env.example -o .env
 ```
 
 In `docker-compose.yml`, replace `build: .` with the `image:` line just below it:
 
 ```yaml
-    image: ghcr.io/mr-sunglasses/hoard:1     # newest 1.x release
+    image: ghcr.io/homelabshq/hoard:1     # newest 1.x release
 ```
 
 | Tag | Follows |
@@ -51,13 +51,13 @@ Pick `1` to get fixes automatically on `docker compose pull`, or an exact versio
 To check that an image was built by this repository's release workflow:
 
 ```bash
-gh attestation verify oci://ghcr.io/mr-sunglasses/hoard:1 --repo Mr-Sunglasses/hoard
+gh attestation verify oci://ghcr.io/homelabshq/hoard:1 --repo homelabshq/hoard
 ```
 
 ### Option B: build from source
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 cp .env.example .env
 ```
 
@@ -191,7 +191,7 @@ git pull && docker compose up -d --build
 
 On `docker stop` (and so on every update), Hoard stops running downloads within a few seconds and saves them as unfinished. They continue from the same byte when Hoard starts again.
 
-To roll back, pin the previous version (`image: ghcr.io/mr-sunglasses/hoard:1.0.0`, or `git checkout v1.0.0`) and run the same commands. [CHANGELOG.md](../CHANGELOG.md) lists what changed in each release, and anything that needs your attention.
+To roll back, pin the previous version (`image: ghcr.io/homelabshq/hoard:1.0.0`, or `git checkout v1.0.0`) and run the same commands. [CHANGELOG.md](../CHANGELOG.md) lists what changed in each release, and anything that needs your attention.
 
 ## Backups
 
@@ -215,7 +215,7 @@ To check a restored model, open it in the library and click **Check files**: eve
 Hoard is a single program, so it also runs under systemd or on a desktop. To build it you need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24 (only for building; the program doesn't need it).
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 (cd ui && npm ci && npm run build)   # the web UI, which goes inside the program
 cargo build --release --locked
 MODELS_DIR=/srv/models CONFIG_DIR=$HOME/.config/hoard APP_PASSWORD=change-me ./target/release/hoard
@@ -236,6 +236,9 @@ All the settings below work as environment variables.
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused, and a running one stops if free space drops below half of it. |
 | `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. You can choose otherwise at each update, and pinned versions always stay and don't count. A lower number takes effect at a model's next update. Needs a disk with hard links. |
-| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
+| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. Automatic updates need it. |
+| `FETCH_MISSING` | `false` | With `true`, a model or file that another program asks for and Hoard doesn't have is fetched from Hugging Face and kept. Anyone who can use Hoard can then fill the disk up to `MIN_FREE_GB`, so set a password. |
+| `MAX_SPEED_MB` | `0` | All downloads together stay below this many megabytes (1,048,576 bytes) per second. Fractions work, such as `0.5`. `0` means no limit. |
+| `NOTIFY_URL` | | Where to send notifications: an ntfy, Discord or Slack address, or any webhook. For ntfy on your own server under another name, write `ntfy+http://10.0.0.5/models`. The address is never shown in the web UI, only its host name. |
 | `MODELS_DIR` / `CONFIG_DIR` | `/models` / `/config` | Where models and settings live. Change the volumes instead when using Docker. |
 | `LISTEN` | `0.0.0.0:8080` | The address and port the program itself listens on. With Docker, use `BIND_ADDRESS` and `PORT` instead. |

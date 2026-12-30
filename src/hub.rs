@@ -437,6 +437,10 @@ pub fn looks_like_token(token: &str) -> bool {
 
 // ---------- errors ----------
 
+pub const NO_SUCH_REVISION: &str = "This model has no such branch or revision.";
+pub const GATED: &str =
+    "This model is gated. Accept its terms on huggingface.co and add a Hugging Face token in Settings.";
+
 fn bad_gateway(message: &str) -> Error {
     Error::new(StatusCode::BAD_GATEWAY, message)
 }
@@ -481,11 +485,8 @@ pub fn response_error(response: &Response) -> Error {
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
     let not_found = "Model not found (or it is private and no Hugging Face token with access is set).";
     match (header("x-error-code"), status.as_u16()) {
-        ("GatedRepo", _) => Error::new(
-            status,
-            "This model is gated. Accept its terms on huggingface.co and add a Hugging Face token in Settings.",
-        ),
-        ("RevisionNotFound", _) => Error::new(status, "This model has no such branch or revision."),
+        ("GatedRepo", _) => Error::new(status, GATED),
+        ("RevisionNotFound", _) => Error::new(status, NO_SUCH_REVISION),
         ("EntryNotFound", _) => Error::new(status, "This file is no longer in the repo."),
         (_, 401) if header("x-error-message").contains("credentials") => {
             Error::new(status, "Hugging Face rejected the saved token. Replace or remove it in Settings.")
