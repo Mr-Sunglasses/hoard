@@ -2,13 +2,13 @@
 
 ## Reporting a vulnerability
 
-Please **don't open a public issue** for a security problem. Report it privately on GitHub: [Security → Report a vulnerability](https://github.com/Mr-Sunglasses/hoard/security/advisories/new).
+Please **don't open a public issue** for a security problem. Report it privately on GitHub: [Security → Report a vulnerability](https://github.com/homelabshq/hoard/security/advisories/new).
 
 Include what an attacker can do, the steps to reproduce it, and the Hoard version (`docker compose logs hoard | grep "Hoard "`). Once a fix is released, the advisory is published with credit to you, unless you'd rather not be named.
 
 ## Supported versions
 
-Fixes go into the newest release only. Images tagged with a major version (`ghcr.io/mr-sunglasses/hoard:1`) pick them up on `docker compose pull`.
+Fixes go into the newest release only. Images tagged with a major version (`ghcr.io/homelabshq/hoard:1`) pick them up on `docker compose pull`.
 
 ## What Hoard protects against
 

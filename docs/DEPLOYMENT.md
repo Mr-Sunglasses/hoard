@@ -25,18 +25,18 @@ There are two ways to get the image. Both use the same `docker-compose.yml` and 
 
 ### Option A: the published image (recommended)
 
-Each release is published to `ghcr.io/mr-sunglasses/hoard` with build provenance and an SBOM.
+Each release is published to `ghcr.io/homelabshq/hoard` with build provenance and an SBOM.
 
 ```bash
 mkdir hoard && cd hoard
-curl -fsSLO https://raw.githubusercontent.com/Mr-Sunglasses/hoard/main/docker-compose.yml
-curl -fsSL  https://raw.githubusercontent.com/Mr-Sunglasses/hoard/main/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/homelabshq/hoard/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/homelabshq/hoard/main/.env.example -o .env
 ```
 
 In `docker-compose.yml`, replace `build: .` with the `image:` line just below it:
 
 ```yaml
-    image: ghcr.io/mr-sunglasses/hoard:1     # newest 1.x release
+    image: ghcr.io/homelabshq/hoard:1     # newest 1.x release
 ```
 
 | Tag | Follows |
@@ -51,13 +51,13 @@ Pick `1` to get fixes automatically on `docker compose pull`, or an exact versio
 To check that an image was built by this repository's release workflow:
 
 ```bash
-gh attestation verify oci://ghcr.io/mr-sunglasses/hoard:1 --repo Mr-Sunglasses/hoard
+gh attestation verify oci://ghcr.io/homelabshq/hoard:1 --repo homelabshq/hoard
 ```
 
 ### Option B: build from source
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 cp .env.example .env
 ```
 
@@ -191,7 +191,7 @@ git pull && docker compose up -d --build
 
 On `docker stop` (and so on every update), Hoard stops running downloads within a few seconds and saves them as unfinished. They continue from the same byte when Hoard starts again.
 
-To roll back, pin the previous version (`image: ghcr.io/mr-sunglasses/hoard:1.0.0`, or `git checkout v1.0.0`) and run the same commands. [CHANGELOG.md](../CHANGELOG.md) lists what changed in each release, and anything that needs your attention.
+To roll back, pin the previous version (`image: ghcr.io/homelabshq/hoard:1.0.0`, or `git checkout v1.0.0`) and run the same commands. [CHANGELOG.md](../CHANGELOG.md) lists what changed in each release, and anything that needs your attention.
 
 ## Backups
 
@@ -215,7 +215,7 @@ To check a restored model, open it in the library and click **Check files**: eve
 Hoard is a single program, so it also runs under systemd or on a desktop. To build it you need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24 (only for building; the program doesn't need it).
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 (cd ui && npm ci && npm run build)   # the web UI, which goes inside the program
 cargo build --release --locked
 MODELS_DIR=/srv/models CONFIG_DIR=$HOME/.config/hoard APP_PASSWORD=change-me ./target/release/hoard

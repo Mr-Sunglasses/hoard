@@ -13,7 +13,7 @@ For a bigger change, please open an issue first to talk it through, so your time
 You need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24.
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 (cd ui && npm ci && npm run build)
 mkdir -p models config
 MODELS_DIR=$PWD/models CONFIG_DIR=$PWD/config LISTEN=127.0.0.1:8080 cargo run
@@ -59,6 +59,6 @@ And check that:
 
 1. Move the **Unreleased** notes in `CHANGELOG.md` under a new version heading, and set the same version in `Cargo.toml`. Run `cargo check` to update `Cargo.lock`.
 2. Commit, then tag and push: `git tag v1.2.0 && git push origin main v1.2.0`.
-3. The release workflow runs every check, publishes `ghcr.io/mr-sunglasses/hoard` for amd64 and arm64 (tags `1.2.0`, `1.2`, `1`, `latest`), and creates the GitHub release from the changelog.
+3. The release workflow runs every check, publishes `ghcr.io/homelabshq/hoard` for amd64 and arm64 (tags `1.2.0`, `1.2`, `1`, `latest`), and creates the GitHub release from the changelog.
 
 Versions follow [semantic versioning](https://semver.org/): a new major version means you have to do something when updating, and the changelog says what.

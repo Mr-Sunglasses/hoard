@@ -5,8 +5,8 @@
   </picture>
 </h1>
 
-[![CI](https://github.com/Mr-Sunglasses/hoard/actions/workflows/ci.yml/badge.svg)](https://github.com/Mr-Sunglasses/hoard/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Mr-Sunglasses/hoard?sort=semver)](https://github.com/Mr-Sunglasses/hoard/releases)
+[![CI](https://github.com/homelabshq/hoard/actions/workflows/ci.yml/badge.svg)](https://github.com/homelabshq/hoard/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/homelabshq/hoard?sort=semver)](https://github.com/homelabshq/hoard/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **A hand-drawn, self-hosted shelf for your Hugging Face models.**
@@ -33,7 +33,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 You need a Linux machine with Docker and Docker Compose.
 
 ```bash
-git clone https://github.com/Mr-Sunglasses/hoard.git && cd hoard
+git clone https://github.com/homelabshq/hoard.git && cd hoard
 
 sudo mkdir -p /srv/models && sudo chown $(id -u):$(id -g) /srv/models
 mkdir -p config && chmod 700 config
@@ -44,7 +44,7 @@ docker compose up -d --build
 
 Open `http://<server-ip>:8080`. With `APP_PASSWORD` set, log in with any username and that password.
 
-Prefer not to build? Every release is published as `ghcr.io/mr-sunglasses/hoard` for amd64 and arm64: swap `build: .` for the `image:` line in `docker-compose.yml`. The [deployment guide](docs/DEPLOYMENT.md) covers that, reverse proxies, updates, backups and monitoring.
+Prefer not to build? Every release is published as `ghcr.io/homelabshq/hoard` for amd64 and arm64: swap `build: .` for the `image:` line in `docker-compose.yml`. The [deployment guide](docs/DEPLOYMENT.md) covers that, reverse proxies, updates, backups and monitoring.
 
 ## Configuration
 

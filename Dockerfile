@@ -32,7 +32,7 @@ ENV MODELS_DIR=/models CONFIG_DIR=/config
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="Hoard" \
       org.opencontainers.image.description="A hand-drawn, self-hosted shelf for your Hugging Face models." \
-      org.opencontainers.image.source="https://github.com/Mr-Sunglasses/hoard" \
+      org.opencontainers.image.source="https://github.com/homelabshq/hoard" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version=$VERSION
 

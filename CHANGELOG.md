@@ -26,7 +26,7 @@ The first release with published images.
 - Download another branch or an older commit of a model, from **Other versions** in its panel.
 - The model card and license are saved with every model, whichever files you pick.
 - Models that disappear from Hugging Face are tagged, with a warning before you delete one. Hoard checks once a day (`CHECK_EVERY_HOURS`), which also finds updates.
-- Docker images for amd64 and arm64 at `ghcr.io/mr-sunglasses/hoard`, with signed build provenance and an SBOM.
+- Docker images for amd64 and arm64 at `ghcr.io/homelabshq/hoard`, with signed build provenance and an SBOM.
 - `TRUSTED_PROXIES` setting: behind a reverse proxy, a visitor who gets the password wrong ten times no longer locks everyone else out.
 - **Check files** compares every file with Hugging Face's checksums for the downloaded commit, also offline; **Repair** downloads damaged or missing files again.
 - Unfinished downloads continue after a restart or power cut, and network errors are retried automatically (after 15 s, 1 min and 5 min).

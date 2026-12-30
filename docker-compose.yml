@@ -2,7 +2,7 @@ services:
   hoard:
     build: .
     # Or run a published release instead of building it here (see docs/DEPLOYMENT.md):
-    # image: ghcr.io/mr-sunglasses/hoard:1
+    # image: ghcr.io/homelabshq/hoard:1
     container_name: hoard
     restart: unless-stopped
     # Run as your NAS user so the downloaded files are owned by you, not root.
