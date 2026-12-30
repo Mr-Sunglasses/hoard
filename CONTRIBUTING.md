@@ -10,7 +10,7 @@ For a bigger change, please open an issue first to talk it through, so your time
 
 ## Setting up
 
-You need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24.
+You need [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24 or newer.
 
 ```bash
 git clone https://github.com/homelabshq/hoard.git && cd hoard
