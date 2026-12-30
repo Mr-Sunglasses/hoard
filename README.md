@@ -1,4 +1,9 @@
-# Hoard
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Hoard" height="84">
+  </picture>
+</h1>
 
 [![CI](https://github.com/Mr-Sunglasses/hoard/actions/workflows/ci.yml/badge.svg)](https://github.com/Mr-Sunglasses/hoard/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Mr-Sunglasses/hoard?sort=semver)](https://github.com/Mr-Sunglasses/hoard/releases)
@@ -57,6 +62,9 @@ All settings go in `.env`. Only `PUID`/`PGID` are required.
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused. |
 | `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. You can choose otherwise at each update, and pinned versions always stay. |
 | `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
+| `FETCH_MISSING` | `false` | With `true`, a model or file that another program asks for and Hoard doesn't have is fetched from Hugging Face and kept. |
+| `MAX_SPEED_MB` | `0` | All downloads together stay below this many megabytes per second. `0` means no limit. |
+| `NOTIFY_URL` | | Where to send notifications: an ntfy, Discord or Slack address, or any webhook. |
 
 Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-compose.yml` to use another folder. `./config` holds the saved token, the download list and what Hugging Face last said about your models, so keep it out of any shared folder.
 
@@ -74,6 +82,18 @@ Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-
 
 **Pins and notes.** Pin a version (the pin icon) and Hoard never deletes it by itself, whatever `KEEP_VERSIONS` says. While the pinned version is the current one, Hoard doesn't offer updates for the model either; unpin it to update. An older commit you picked yourself is pinned from the start. The pencil icon adds a note, like "works with my LoRA". Pins and notes stay with their version when you update or go back.
 
+**Automatic updates.** Open a model and tick **Update by itself**, and Hoard fetches new versions right after its regular check. The version you had is kept, as `KEEP_VERSIONS` says. Pinning a model or going back to an old version turns this off.
+
+**Notifications.** Set `NOTIFY_URL` to hear about finished and failed downloads, updates, and models that disappear from Hugging Face:
+
+```bash
+NOTIFY_URL=https://ntfy.sh/some-name-nobody-guesses     # or your own server: ntfy+http://10.0.0.5/models
+NOTIFY_URL=https://discord.com/api/webhooks/...         # or a Slack webhook
+NOTIFY_URL=http://homeassistant.local:8123/api/webhook/hoard   # anything else gets JSON
+```
+
+Settings has a button to send a test message. Downloads that other programs start don't send any.
+
 **Gone from Hugging Face.** This tag means Hugging Face no longer has the model: it was deleted, taken down or made private. Your copy keeps working, and Hoard warns you before you delete it. A renamed model is tagged *renamed* and still gets updates.
 
 **On your other computers.** Point a program that downloads from Hugging Face at Hoard, and it finds the models on your shelf:
@@ -87,7 +107,9 @@ llama-server -hf bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M
 python -c 'from transformers import AutoTokenizer; AutoTokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")'
 ```
 
-It works with anything built on `huggingface_hub` (transformers, diffusers, vLLM…) and with llama.cpp. Only finished models on your shelf are offered, with the files you saved; Hoard doesn't fetch missing ones. For an old version, use its commit as the revision. Folders you added by hand work too: `me__mine` is `me/mine`. Use letters and digits in the password, since other characters need escaping in an address. These programs also send your Hugging Face token along if they have one. Hoard ignores it, but over plain HTTP others on the network could read it, so unset `HF_TOKEN` there if you don't need it.
+It works with anything built on `huggingface_hub` (transformers, diffusers, vLLM…) and with llama.cpp. Only finished models on your shelf are offered, with the files you saved. For an old version, use its commit as the revision. Folders you added by hand work too: `me__mine` is `me/mine`. Use letters and digits in the password, since other characters need escaping in an address. These programs also send your Hugging Face token along if they have one. Hoard ignores it, but over plain HTTP others on the network could read it, so unset `HF_TOKEN` there if you don't need it.
+
+**Fetch on demand.** With `FETCH_MISSING=true`, Hoard also fetches what isn't on the shelf yet: the first computer that asks for a model gets it while Hoard saves it, and the next one gets it from your NAS. Only the files a program asks for are fetched. A model you already have stays at its version, and pressing **Stop** in Downloads means programs can't start it again until you resume it or clear it from the list. For a gated model, Hoard uses its own token, so everyone who can use Hoard can load it. Keep that in mind before you turn this on without a password.
 
 **Pickle warnings.** `.bin`, `.pt` and `.pth` files use Python pickle, which can run code when loaded with `torch.load()`. Hoard tags them, warns before downloading them, and shows the results of Hugging Face's security scan. Prefer safetensors when a repo offers both.
 

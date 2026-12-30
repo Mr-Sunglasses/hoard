@@ -37,7 +37,7 @@
 <div class="page" inert={ui.panel !== null || ui.modalOpen}>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark sk"><Icon name="cube" /></span>
+      <img class="brand-mark" src="/static/favicon.svg" alt="">
       <div class="brand-name">Hoard<small>your Hugging Face shelf</small></div>
     </div>
 

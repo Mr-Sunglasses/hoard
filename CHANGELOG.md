@@ -16,6 +16,10 @@ The first release with published images.
 ### Added
 
 - Other computers can load models from Hoard as if it were Hugging Face: set `HF_ENDPOINT` to Hoard's address. Works offline with `huggingface_hub`, transformers and llama.cpp.
+- Fetch on demand: with `FETCH_MISSING=true`, a model another program asks for is fetched from Hugging Face and kept, and the program gets it while it's being saved.
+- Notifications on ntfy, Discord, Slack or any webhook (`NOTIFY_URL`) when a download finishes or fails, an update is out, or a model disappears from Hugging Face.
+- Models can update by themselves: tick **Update by itself** in a model's versions. Pinned models never do.
+- Download speed limit (`MAX_SPEED_MB`), shared by all downloads.
 - Updating a model keeps the version you had. Go back to it from the library, also offline, or delete it. Unchanged files are stored once. `KEEP_VERSIONS` limits how many are kept.
 - Pin a version so Hoard never replaces or deletes it by itself, and write notes on versions.
 - **Update** first shows what changed and how much there is to download, and lets you keep or replace the version you have.
@@ -31,6 +35,7 @@ The first release with published images.
 - Pickle warnings for `.bin`, `.pt` and `.pth` files, and Hugging Face's security scan results on each repo.
 - Host check (`ALLOWED_HOSTS`) against DNS rebinding, a lockout after ten wrong passwords, and a strict Content Security Policy.
 - Deployment guide (reverse proxies, updates, backups, monitoring), security policy and contributing guide.
+- A logo of its own: an H that is a shelf, with a model on it.
 
 ### Fixed
 

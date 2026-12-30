@@ -42,8 +42,9 @@
       <div class="name"><RepoName repoId={job.repo_id} /></div>
       <div class="sub">
         {@render status()}
+        {#if job.demand}<span class="tag" title="A program on another computer needs files of this model">asked for by a program</span>{/if}
         <span>{job.status === "queued" ? "" : `${format.bytes(done)} of `}{format.bytes(job.total_bytes)}</span>
-        <span class="wide-only">{job.file_count} files</span>
+        <span class="wide-only">{job.file_count} {job.file_count === 1 ? "file" : "files"}</span>
       </div>
       {#if job.status === "downloading"}
         <div class={["progress sk", percent < 0.5 && "waiting"]}><div style:width="{percent}%"></div></div>
@@ -62,7 +63,10 @@
 {#snippet status()}
   {#if job.status === "downloading"}
     <span class="tag hl">{percent.toFixed(0)}%</span>
-    <span>{rate ? `${format.bytes(rate)}/s` : "warming up…"}</span>
+    <span>
+      {#if job.demand && done === job.total_bytes}waiting for more files
+      {:else}{rate ? `${format.bytes(rate)}/s` : "warming up…"}{/if}
+    </span>
     {#if timeLeft}<span>~{timeLeft} left</span>{/if}
   {:else if job.status === "queued"}
     <span class="tag">waiting for a free slot</span>

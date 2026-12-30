@@ -79,6 +79,17 @@ fn find(model: &Path, sha: &str) -> Result<Version> {
     version.ok_or_else(|| Error::not_found("This version isn't on the shelf"))
 }
 
+/// Let a model update by itself, or not.
+pub fn set_auto_update(model: &Path, on: bool) -> Result<()> {
+    let meta = storage::read_meta(model);
+    let mut meta = meta.ok_or_else(|| Error::bad_request("This folder was not downloaded by Hoard"))?;
+    if on && meta.pinned {
+        return Err(Error::conflict("This model is pinned to its version. Unpin it first"));
+    }
+    meta.auto_update = on;
+    storage::write_meta(model, &meta).map_err(|err| Error::io("write to", model, err))
+}
+
 /// Pin the current or an old version, or write a note on it. None leaves things as they are.
 pub fn annotate(model: &Path, sha: &str, pinned: Option<bool>, note: Option<&str>) -> Result<()> {
     let current = storage::read_meta(model).filter(|meta| meta.sha.as_deref() == Some(sha));
@@ -88,6 +99,7 @@ pub fn annotate(model: &Path, sha: &str, pinned: Option<bool>, note: Option<&str
     };
     if let Some(pinned) = pinned {
         meta.pinned = pinned;
+        meta.auto_update &= !pinned;
     }
     if let Some(note) = note {
         let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -147,7 +159,7 @@ pub fn keep(model: &Path, meta: &Meta) -> Result<PathBuf> {
                 result => result?,
             }
         }
-        storage::write_meta(&staging, &Meta { kept_at: Some(now), keep: None, ..meta.clone() })?;
+        storage::write_meta(&staging, &Meta { kept_at: Some(now), keep: None, auto_update: false, ..meta.clone() })?;
         let target = model.join(VERSIONS_DIR).join(sha);
         remove_dir(&target)?;
         fs::rename(&staging, &target)?;

@@ -34,6 +34,8 @@ export default defineConfig({
         MIN_FREE_GB: "0",
         MAX_PARALLEL_DOWNLOADS: "1",
         CHECK_EVERY_HOURS: "0",
+        FETCH_MISSING: "true",
+        NOTIFY_URL: `http://127.0.0.1:${HUB_PORT}/hook/secret`,
       },
       url: `http://127.0.0.1:${PORT}/healthz`,
     },

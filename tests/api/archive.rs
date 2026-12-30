@@ -265,7 +265,7 @@ async fn models_are_checked_by_themselves() {
     let w = World::with(|c| c.check_every = Duration::from_millis(50)).await;
     saved(&w).await;
     publish_v2(&w);
-    tokio::spawn(w.app.upstream.clone().watch());
+    tokio::spawn(w.app.clone().watch());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while w.shelf().await[FOLDER]["upstream"]["update_available"] != true {
         assert!(tokio::time::Instant::now() < deadline);

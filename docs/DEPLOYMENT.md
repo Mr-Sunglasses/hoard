@@ -236,6 +236,9 @@ All the settings below work as environment variables.
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused, and a running one stops if free space drops below half of it. |
 | `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. You can choose otherwise at each update, and pinned versions always stay and don't count. A lower number takes effect at a model's next update. Needs a disk with hard links. |
-| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
+| `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. Automatic updates need it. |
+| `FETCH_MISSING` | `false` | With `true`, a model or file that another program asks for and Hoard doesn't have is fetched from Hugging Face and kept. Anyone who can use Hoard can then fill the disk up to `MIN_FREE_GB`, so set a password. |
+| `MAX_SPEED_MB` | `0` | All downloads together stay below this many megabytes (1,048,576 bytes) per second. Fractions work, such as `0.5`. `0` means no limit. |
+| `NOTIFY_URL` | | Where to send notifications: an ntfy, Discord or Slack address, or any webhook. For ntfy on your own server under another name, write `ntfy+http://10.0.0.5/models`. The address is never shown in the web UI, only its host name. |
 | `MODELS_DIR` / `CONFIG_DIR` | `/models` / `/config` | Where models and settings live. Change the volumes instead when using Docker. |
 | `LISTEN` | `0.0.0.0:8080` | The address and port the program itself listens on. With Docker, use `BIND_ADDRESS` and `PORT` instead. |

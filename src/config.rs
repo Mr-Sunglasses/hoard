@@ -27,6 +27,12 @@ pub struct Config {
     pub keep_versions: Option<usize>,
     /// How often to ask Hugging Face about the models on the shelf. Zero means never.
     pub check_every: Duration,
+    /// Download files other programs ask for when they aren't on the shelf.
+    pub fetch_missing: bool,
+    /// All downloads together stay below this many bytes per second. None means no limit.
+    pub max_speed: Option<u64>,
+    /// Where to send notifications.
+    pub notify_url: Option<String>,
     /// The unit all retry delays are based on (one second, except in tests).
     pub retry_delay: Duration,
 }
@@ -48,6 +54,29 @@ fn number(name: &str, default: u64) -> u64 {
             default
         })
     })
+}
+
+fn switch(name: &str) -> bool {
+    match var(name).map(|v| v.to_lowercase()).as_deref() {
+        None | Some("false" | "no" | "off" | "0") => false,
+        Some("true" | "yes" | "on" | "1") => true,
+        Some(other) => {
+            tracing::error!("{name} should be true or false, not {other:?}; using false");
+            false
+        }
+    }
+}
+
+/// Megabytes per second; 0 means no limit.
+fn speed(value: Option<&str>) -> Option<u64> {
+    let value = value?;
+    match value.parse::<f64>() {
+        Ok(mb) if mb.is_finite() && mb >= 0.0 => (mb > 0.0).then(|| ((mb * 1048576.0) as u64).max(1024)),
+        _ => {
+            tracing::error!("MAX_SPEED_MB should be a number, not {value:?}; downloading without a limit");
+            None
+        }
+    }
 }
 
 /// "all" or a number. A typo must not delete anything, so it means "all" too.
@@ -84,6 +113,9 @@ impl Config {
             min_free_bytes: number("MIN_FREE_GB", 2) << 30,
             keep_versions: keep_versions(var("KEEP_VERSIONS").as_deref()),
             check_every: Duration::from_secs(number("CHECK_EVERY_HOURS", 24).saturating_mul(3600)),
+            fetch_missing: switch("FETCH_MISSING"),
+            max_speed: speed(var("MAX_SPEED_MB").as_deref()),
+            notify_url: var("NOTIFY_URL"),
             retry_delay: Duration::from_secs(1),
         }
     }
@@ -98,6 +130,14 @@ mod tests {
         assert_eq!(
             [None, Some("ALL"), Some("x"), Some("0"), Some("3")].map(keep_versions),
             [None, None, None, Some(0), Some(3)]
+        );
+    }
+
+    #[test]
+    fn speeds() {
+        assert_eq!(
+            [None, Some("0"), Some("2"), Some("0.5"), Some("fast"), Some("-1"), Some("inf")].map(speed),
+            [None, None, Some(2 << 20), Some(1 << 19), None, None, None]
         );
     }
 

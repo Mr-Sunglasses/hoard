@@ -13,6 +13,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -43,22 +44,40 @@ struct Answer {
     moved_to: Option<String>,
     /// The newest commit of the branch. Stays known after the model is gone.
     latest_sha: Option<String>,
+    /// What `news` has reported, so nobody hears it twice.
+    #[serde(default)]
+    told_sha: Option<String>,
+    #[serde(default)]
+    told_gone: bool,
+}
+
+/// What's worth acting on.
+#[derive(Default)]
+pub struct News {
+    pub update: bool,
+    /// This is the first time the update is reported.
+    pub fresh: bool,
+    /// It just disappeared from Hugging Face.
+    pub gone: bool,
 }
 
 impl Answer {
+    fn has_update(&self, local_sha: Option<&str>) -> bool {
+        self.gone_since.is_none() && self.latest_sha.is_some() && self.latest_sha.as_deref() != local_sha
+    }
+
     fn is_about(&self, repo_id: &str, revision: &str) -> bool {
         self.repo_id == repo_id && self.revision == revision
     }
 
     fn view(&self, local_sha: Option<&str>) -> Value {
-        let update = self.gone_since.is_none() && self.latest_sha.is_some() && self.latest_sha.as_deref() != local_sha;
         json!({
             "checked_at": self.checked_at,
             "gone_since": self.gone_since,
             "moved_to": self.moved_to,
             "latest_sha": self.latest_sha,
             "local_sha": local_sha,
-            "update_available": update,
+            "update_available": self.has_update(local_sha),
         })
     }
 }
@@ -94,6 +113,23 @@ impl Upstream {
         answers.models.get(folder).filter(|a| a.is_about(repo_id, revision)).map(|a| a.view(local_sha))
     }
 
+    /// What the last answer about a model means for it. Marks it as reported.
+    pub fn news(&self, folder: &str, meta: &Meta) -> News {
+        let mut answers = self.answers.lock().unwrap();
+        let answer = answers.models.get_mut(folder).filter(|a| a.is_about(&meta.repo_id, &meta.revision));
+        let Some(answer) = answer else { return News::default() };
+        let update = answer.has_update(meta.sha.as_deref());
+        let fresh = update && answer.told_sha != answer.latest_sha;
+        // A pinned model may be unpinned later, and then it's still news.
+        if fresh && !meta.pinned {
+            answer.told_sha = answer.latest_sha.clone();
+        }
+        let is_gone = answer.gone_since.is_some();
+        let gone = is_gone && !std::mem::replace(&mut answer.told_gone, is_gone);
+        answer.told_gone = is_gone;
+        News { update, fresh, gone }
+    }
+
     /// Ask Hugging Face about one model.
     pub async fn check(self: &Arc<Self>, folder: &str, meta: &Meta) -> Result<Value> {
         let answer = self.ask(folder, meta).await?;
@@ -110,6 +146,8 @@ impl Upstream {
             gone_since: None,
             moved_to: None,
             latest_sha: Some(sha.to_owned()),
+            told_sha: Some(sha.to_owned()),
+            told_gone: false,
         };
         self.answers.lock().unwrap().models.insert(folder.to_owned(), answer);
         self.save().await;
@@ -125,6 +163,7 @@ impl Upstream {
         let now = Utc::now();
         let mut answers = self.answers.lock().unwrap();
         let before = answers.models.get(folder).filter(|a| a.is_about(&meta.repo_id, &meta.revision));
+        let (told_sha, told_gone) = before.map(|a| (a.told_sha.clone(), a.told_gone)).unwrap_or_default();
         let answer = match found {
             Found::Yes { id, sha } => Answer {
                 repo_id: meta.repo_id.clone(),
@@ -133,6 +172,8 @@ impl Upstream {
                 gone_since: None,
                 moved_to: (id != meta.repo_id).then_some(id),
                 latest_sha: Some(sha),
+                told_sha,
+                told_gone,
             },
             Found::Gone => {
                 let gone_since = before.and_then(|a| a.gone_since);
@@ -146,6 +187,8 @@ impl Upstream {
                     gone_since: gone_since.or(Some(now)),
                     moved_to: before.and_then(|a| a.moved_to.clone()),
                     latest_sha: before.and_then(|a| a.latest_sha.clone()),
+                    told_sha,
+                    told_gone,
                 }
             }
         };
@@ -188,8 +231,8 @@ impl Upstream {
         result
     }
 
-    /// Keep checking, once per CHECK_EVERY_HOURS, until the server stops.
-    pub async fn watch(self: Arc<Self>) {
+    /// Keep checking, once per CHECK_EVERY_HOURS, until the server stops. `then` runs after each round.
+    pub async fn watch(self: Arc<Self>, then: impl Fn() -> BoxFuture<'static, ()>) {
         let every = self.config.check_every;
         if every.is_zero() {
             return;
@@ -201,9 +244,12 @@ impl Upstream {
             if !self.sleep(every.saturating_sub(age).max(pause)).await {
                 return;
             }
-            if let Err(err) = self.check_all().await
-                && !self.closing.is_cancelled()
-            {
+            let result = self.check_all().await;
+            if self.closing.is_cancelled() {
+                return;
+            }
+            then().await;
+            if let Err(err) = result {
                 tracing::info!("Couldn't ask Hugging Face about the models on the shelf: {}", err.message);
                 pause = self.config.retry_delay * AFTER_FAILURE;
             }
@@ -218,7 +264,7 @@ impl Upstream {
         }
     }
 
-    async fn save(self: &Arc<Self>) {
+    pub async fn save(self: &Arc<Self>) {
         let this = self.clone();
         let written = tokio::task::spawn_blocking(move || {
             let answers = this.answers.lock().unwrap();

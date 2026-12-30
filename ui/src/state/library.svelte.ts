@@ -22,6 +22,8 @@ class Library {
   problems = $state.raw<string[]>([]);
   /** Does an update keep the version it replaces, if nobody says otherwise? */
   keepsVersions = $state(true);
+  fetchesMissing = $state(false);
+  checksDaily = $state(true);
   /** Update checks made on this page, by folder name. What they found is in the model's `upstream`. */
   private asked = $state<Record<string, "checking" | "done" | { error: string }>>({});
   /** By folder name. */
@@ -39,6 +41,8 @@ class Library {
       this.dir = shelf.models_dir;
       this.problems = shelf.problems;
       this.keepsVersions = shelf.keep_versions !== 0;
+      this.fetchesMissing = shelf.fetch_missing;
+      this.checksDaily = shelf.checks_daily;
       this.error = "";
       this.loaded = true;
     } catch (error) {
@@ -94,6 +98,11 @@ class Library {
   async update(name: string, keep?: boolean) {
     await api.post(url(name, "/update"), { keep });
     this.filesWillChange(name);
+  }
+
+  async setAutoUpdate(name: string, on: boolean) {
+    await api.put(url(name), { auto_update: on });
+    await this.load();
   }
 
   // ---------- checking files ----------

@@ -28,7 +28,7 @@ use crate::{
     hub::{self, Search, SearchResult, TokenOwner},
     jobs::{self, JobView},
     mirror, selection,
-    storage::{self, FileEntry, Meta},
+    storage::{self, FileEntry},
     verify::{self, CheckView},
     versions::{self, VersionView},
 };
@@ -51,7 +51,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/downloads/clear", post(clear_downloads))
         .route("/api/downloads/{id}", delete(stop_download))
         .route("/api/library", get(library))
-        .route("/api/library/{name}", delete(delete_model))
+        .route("/api/library/{name}", delete(delete_model).put(change_model))
         .route("/api/library/{name}/files", get(model_files))
         .route("/api/library/{name}/check", get(check_update))
         .route("/api/library/{name}/changes", get(update_changes))
@@ -61,6 +61,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/library/{name}/versions", get(list_versions))
         .route("/api/library/{name}/versions/{sha}", delete(delete_version).put(annotate_version))
         .route("/api/library/{name}/versions/{sha}/restore", post(restore_version))
+        .route("/api/settings/notifications", get(notifications).post(test_notification))
         .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
         // Everything else may be another program asking for a model.
         .fallback(mirror::answer)
@@ -265,6 +266,8 @@ async fn library(State(app): S, params: Result<Query<LibraryParams>, QueryReject
             "models_dir": app.config.models_dir.to_string_lossy(),
             "models": models,
             "keep_versions": app.config.keep_versions,
+            "fetch_missing": app.config.fetch_missing,
+            "checks_daily": !app.config.check_every.is_zero(),
             "disk": app.shelf.disk()?,
             "problems": app.shelf.setup_problems(),
         })))
@@ -280,24 +283,14 @@ async fn model_files(State(app): S, Path(name): Path<String>) -> Result<Json<Vec
     .await
 }
 
-/// Folders copied in by hand can't be checked or updated: Hoard doesn't know where they came from.
-async fn managed_meta(app: &Arc<App>, name: String) -> Result<Meta> {
-    let models_dir = app.config.models_dir.clone();
-    blocking(move || {
-        storage::read_meta(&storage::existing_model_dir(&models_dir, &name)?)
-            .ok_or_else(|| Error::bad_request("This folder was not downloaded by Hoard"))
-    })
-    .await
-}
-
 async fn check_update(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
-    let meta = managed_meta(&app, name.clone()).await?;
+    let meta = app.managed_meta(&name).await?;
     Ok(Json(app.upstream.check(&name, &meta).await?))
 }
 
 /// What an update would change, so people can decide whether they want it.
 async fn update_changes(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
-    let mut meta = managed_meta(&app, name.clone()).await?;
+    let mut meta = app.managed_meta(&name).await?;
     meta.revision = or_main(&meta.revision).to_owned();
     let (repo_id, local) = (meta.repo_id.clone(), meta.sha.clone());
     let changes = app.jobs.preview(&name, meta).await?;
@@ -322,29 +315,13 @@ async fn update_model(State(app): S, Path(name): Path<String>, body: Bytes) -> R
         [] => UpdateRequest::default(),
         json => serde_json::from_slice(json).map_err(|e| Error::bad_request(format!("Unreadable request: {e}")))?,
     };
-    let meta = managed_meta(&app, name.clone()).await?;
-    // Finish a pinned version as it is, rather than going on to the newest.
-    let commit = meta.sha.as_deref().filter(|_| meta.pinned && meta.incomplete);
-    let request = jobs::Request {
-        repo_id: &meta.repo_id,
-        folder: Some(&name),
-        revision: or_main(&meta.revision),
-        include: meta.include,
-        commit,
-        keep,
-        ..jobs::Request::default()
-    };
-    let job = app.jobs.start(request).await?;
-    if commit.is_none() {
-        app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
-    }
-    Ok(Json(job))
+    Ok(Json(app.update(&name, keep).await?))
 }
 
 async fn check_files(State(app): S, Path(name): Path<String>) -> Result<Json<CheckView>> {
     let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
     let claim = app.claims.claim(&name, Use::Check)?;
-    let meta = managed_meta(&app, name.clone()).await?;
+    let meta = app.managed_meta(&name).await?;
     if meta.incomplete {
         return Err(Error::conflict("Finish the download before checking the files"));
     }
@@ -358,7 +335,7 @@ async fn check_status(State(app): S, Path(name): Path<String>) -> Result<Json<Ch
 
 /// Download the files the last check found damaged or missing again, from the same commit.
 async fn repair(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
-    let meta = managed_meta(&app, name.clone()).await?;
+    let meta = app.managed_meta(&name).await?;
     let check = app.checks.status(&name).filter(|c| c.status == verify::Status::Done && !c.problems.is_empty());
     let check = check.ok_or_else(|| Error::bad_request("Check the files first; there's nothing to repair"))?;
     let request = jobs::Request {
@@ -387,6 +364,21 @@ async fn delete_model(State(app): S, Path(name): Path<String>) -> Result<Json<Va
         Ok(ok())
     })
     .await
+}
+
+#[derive(Deserialize)]
+struct ModelSettings {
+    auto_update: bool,
+}
+
+async fn change_model(
+    State(app): S,
+    Path(name): Path<String>,
+    body: Result<Json<ModelSettings>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let Json(ModelSettings { auto_update }) = body?;
+    change_versions(&app, name, move |dir| versions::set_auto_update(dir, auto_update)).await?;
+    Ok(ok())
 }
 
 async fn list_versions(State(app): S, Path(name): Path<String>) -> Result<Json<Vec<VersionView>>> {
@@ -445,6 +437,18 @@ async fn change_versions(
 }
 
 // ---------- settings ----------
+
+/// Where notifications go. Only the host name: the rest of the address may be secret.
+async fn notifications(State(app): S) -> Json<Value> {
+    let target = app.notifier.target();
+    Json(json!({ "service": target.map(|t| t.0), "host": target.map(|t| t.1) }))
+}
+
+async fn test_notification(State(app): S) -> Result<Json<Value>> {
+    app.notifier.post("test", "Hoard can reach you here. This is only a test.", &[]).await?;
+    Ok(ok())
+}
+
 // The token is never sent back to the browser, only who it belongs to.
 
 fn token_json(owner: TokenOwner) -> Value {

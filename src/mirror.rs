@@ -13,6 +13,7 @@
 //! ```
 //!
 //! Only finished models are offered. While one is being updated, that's the version before.
+//! With FETCH_MISSING, whatever isn't here is fetched from Hugging Face (see demand.rs).
 
 use std::{
     borrow::Cow,
@@ -39,8 +40,10 @@ use tokio_util::io::ReaderStream;
 
 use crate::{
     App,
-    checksum::hex,
+    checksum::{Checksum, hex},
+    demand::{self, Listing, Tail},
     error::{Error, blocking},
+    hub,
     storage::{self, Meta, Shelf},
     versions,
 };
@@ -56,35 +59,65 @@ pub async fn answer(State(app): State<Arc<App>>, request: Request) -> Response {
     let query = request.uri().query().unwrap_or("");
     let recursive =
         query.split('&').any(|p| matches!(p.to_ascii_lowercase().as_str(), "recursive=true" | "recursive=1"));
+    let (method, headers) = (request.method(), request.headers());
 
     let shelf = app.shelf.clone();
-    let found = blocking(move || {
-        let what = ask.what;
-        Ok(versions_of(&shelf, &ask.repo).and_then(|all| match what {
-            What::Refs => Ok(Answer::Json(refs(&all))),
-            What::Info => Ok(Answer::Json(pick(&all, &ask.revision)?.info())),
-            What::Tree(path) => pick(&all, &ask.revision)?.tree(&path, recursive).map(Answer::Json),
-            What::File(path) => pick(&all, &ask.revision)?.file(&path),
-        }))
-    });
-    match found.await {
-        Err(err) => err.into_response(),
-        Ok(Err(refusal)) => refusal.into_response(),
-        Ok(Ok(Answer::Json(json))) => Json(json).into_response(),
-        Ok(Ok(Answer::File { path, commit, file })) => {
-            send(&path, &commit, &file, request.method(), request.headers()).await
-        }
+    let wanted = ask.clone();
+    let on_shelf =
+        blocking(move || Ok(versions_of(&shelf, &wanted.repo).and_then(|all| find_in(&all, &wanted, recursive))));
+    let on_shelf = match on_shelf.await {
+        Ok(result) => result,
+        Err(err) => return err.into_response(),
+    };
+    // A file that's here is simply sent. A list may lack files that Hoard could fetch.
+    let complete = matches!(on_shelf, Ok(Answer::File { .. })) || !demand::may_fetch(&app, headers);
+    let answer = if complete { on_shelf } else { find_upstream(&app, &ask, recursive, on_shelf).await };
+    match answer {
+        Err(refusal) => refusal.into_response(),
+        Ok(Answer::Json(json)) => Json(json).into_response(),
+        Ok(Answer::File { path, commit, file }) => send(&path, &commit, &file, method, headers).await,
+        Ok(Answer::Coming { listing, file }) => fetch(&app, &listing, &file, method, headers).await,
+    }
+}
+
+fn find_in(all: &[Snapshot], ask: &Ask, recursive: bool) -> Result<Answer> {
+    match &ask.what {
+        What::Refs => Ok(Answer::Json(refs(all))),
+        What::Info => Ok(Answer::Json(pick(all, &ask.revision)?.info())),
+        What::Tree(path) => pick(all, &ask.revision)?.tree(path, recursive).map(Answer::Json),
+        What::File(path) => pick(all, &ask.revision)?.file(path),
+    }
+}
+
+/// The same, with all files the repo has on Hugging Face. Falls back to what's on the shelf.
+async fn find_upstream(app: &App, ask: &Ask, recursive: bool, on_shelf: Result<Answer>) -> Result<Answer> {
+    let listing = match demand::listing(app, &ask.repo, &ask.revision).await {
+        Ok(Some(listing)) => listing,
+        Ok(None) => return on_shelf,
+        // Offline, a model on the shelf must work as if it had never heard of the other files.
+        Err(err) => match on_shelf {
+            Err(refusal) if refusal.code != "EntryNotFound" => return Err(Refusal::from(err)),
+            _ => return on_shelf,
+        },
+    };
+    let snapshot = [Snapshot::upstream(&listing)];
+    let ask = Ask { revision: listing.branch.clone(), ..ask.clone() };
+    match find_in(&snapshot, &ask, recursive)? {
+        Answer::File { file, .. } => Ok(Answer::Coming { listing, file }),
+        answer => Ok(answer),
     }
 }
 
 // ---------- what's asked ----------
 
+#[derive(Clone)]
 struct Ask {
     repo: String,
     revision: String,
     what: What,
 }
 
+#[derive(Clone)]
 enum What {
     Info,
     Refs,
@@ -122,11 +155,22 @@ impl Ask {
 
 enum Answer {
     Json(Value),
-    File { path: PathBuf, commit: String, file: Offered },
+    File {
+        path: PathBuf,
+        commit: String,
+        file: Offered,
+    },
+    /// Not here yet.
+    Coming {
+        listing: Arc<Listing>,
+        file: Offered,
+    },
 }
 
 /// Programs tell these apart by a code in the headers.
 struct Refusal {
+    status: StatusCode,
+    /// Empty if there's no code for it.
     code: &'static str,
     message: String,
 }
@@ -134,13 +178,29 @@ struct Refusal {
 type Result<T> = std::result::Result<T, Refusal>;
 
 fn refuse<T>(code: &'static str, message: String) -> Result<T> {
-    Err(Refusal { code, message })
+    Err(Refusal { status: StatusCode::NOT_FOUND, code, message })
+}
+
+impl From<Error> for Refusal {
+    fn from(err: Error) -> Self {
+        let (status, code) = match (err.message.as_str(), err.status) {
+            (hub::NO_SUCH_REVISION, _) => (StatusCode::NOT_FOUND, "RevisionNotFound"),
+            (message, _) if message.ends_with(hub::GATED) => (StatusCode::FORBIDDEN, "GatedRepo"),
+            (_, StatusCode::NOT_FOUND) => (StatusCode::NOT_FOUND, "RepoNotFound"),
+            // Programs try again after this one.
+            (_, StatusCode::CONFLICT) => (StatusCode::SERVICE_UNAVAILABLE, ""),
+            (_, status) => (status, ""),
+        };
+        Self { status, code, message: err.message }
+    }
 }
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        let mut response = (StatusCode::NOT_FOUND, Json(json!({ "error": self.message }))).into_response();
-        response.headers_mut().insert("x-error-code", HeaderValue::from_static(self.code));
+        let mut response = (self.status, Json(json!({ "error": self.message }))).into_response();
+        if !self.code.is_empty() {
+            response.headers_mut().insert("x-error-code", HeaderValue::from_static(self.code));
+        }
         if let Ok(message) = HeaderValue::from_str(&self.message) {
             response.headers_mut().insert("x-error-message", message);
         }
@@ -187,7 +247,7 @@ fn versions_of(shelf: &Shelf, repo: &str) -> Result<Vec<Snapshot>> {
 
 /// The model's folder. Like Hugging Face, this doesn't care about upper and lower case, and still
 /// knows a renamed model by its old name.
-fn find(shelf: &Shelf, repo: &str) -> Option<(PathBuf, Meta)> {
+pub fn find(shelf: &Shelf, repo: &str) -> Option<(PathBuf, Meta)> {
     let folders = shelf.folders();
     let is_named = |dir: &Path, name: &str| {
         dir.file_name().is_some_and(|folder| folder.to_string_lossy().eq_ignore_ascii_case(name))
@@ -208,11 +268,14 @@ fn find(shelf: &Shelf, repo: &str) -> Option<(PathBuf, Meta)> {
         })
 }
 
+/// Does this mean the commit? The first characters are enough.
+pub fn is_commit(commit: &str, revision: &str) -> bool {
+    revision.len() >= 7 && revision.is_ascii() && commit.starts_with(&revision.to_ascii_lowercase())
+}
+
 /// A branch, a commit, or the first characters of one.
 fn pick<'a>(all: &'a [Snapshot], revision: &str) -> Result<&'a Snapshot> {
-    let by_commit = |s: &&Snapshot| {
-        revision.len() >= 7 && revision.is_ascii() && s.commit.starts_with(&revision.to_ascii_lowercase())
-    };
+    let by_commit = |s: &&Snapshot| is_commit(&s.commit, revision);
     let found = all.iter().find(|s| s.branch() == revision).or_else(|| all.iter().find(by_commit));
     found.map_or_else(
         || {
@@ -234,6 +297,29 @@ fn refs(all: &[Snapshot]) -> Value {
 }
 
 impl Snapshot {
+    /// A version that's on Hugging Face.
+    fn upstream(listing: &Listing) -> Self {
+        let info = &listing.info;
+        let files = info.files.iter().map(|f| Offered {
+            path: f.path.clone(),
+            size: f.size,
+            id: f
+                .checksum
+                .as_ref()
+                .map_or_else(|| made_up_id(&format!("{}\0{}", f.path, info.sha)), |c| c.hex().into()),
+            large: matches!(f.checksum, Some(Checksum::Sha256(_))),
+        });
+        let meta = Meta {
+            repo_id: info.id.clone(),
+            revision: listing.branch.clone(),
+            license: info.license.clone(),
+            pipeline_tag: info.pipeline_tag.clone(),
+            library_name: info.library_name.clone(),
+            ..Meta::default()
+        };
+        Self { dir: PathBuf::new(), meta, commit: info.sha.clone(), files: files.collect() }
+    }
+
     fn read(dir: PathBuf, meta: Meta) -> Self {
         let offered = |path: String| {
             let on_disk = fs::metadata(dir.join(&path)).ok().filter(|m| m.is_file())?;
@@ -361,46 +447,88 @@ async fn send(path: &Path, commit: &str, file: &Offered, method: &Method, header
         Ok(_) => return Error::conflict("This file is changing. Try again.").into_response(),
         Err(err) => return Error::io("read", path, err).into_response(),
     };
-
-    let etag = format!("\"{}\"", file.id);
-    let mut answer = HeaderMap::new();
-    let mut set = |name: &'static str, value: &str| {
-        if let Ok(value) = HeaderValue::from_str(value) {
-            answer.insert(name, value);
-        }
-    };
-    set("etag", &etag);
-    set("x-repo-commit", commit);
-    set("accept-ranges", "bytes");
-    // Never a type a browser would open: these files come from strangers.
-    set("content-type", "application/octet-stream");
-    set("content-disposition", "attachment");
-
-    let range = headers.get(header::RANGE).filter(|_| method == Method::GET);
-    let still_same = headers.get(header::IF_RANGE).is_none_or(|v| v.as_bytes() == etag.as_bytes());
-    let range = range.filter(|_| still_same).and_then(|v| parse_range(v.to_str().ok()?, file.size));
-    let (status, start, length) = match range {
-        None => (StatusCode::OK, 0, file.size),
-        Some(None) => {
-            set("content-range", &format!("bytes */{}", file.size));
-            return (StatusCode::RANGE_NOT_SATISFIABLE, answer).into_response();
-        }
-        Some(Some((start, end))) => {
-            set("content-range", &format!("bytes {start}-{end}/{}", file.size));
-            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
-        }
-    };
-    set("content-length", &length.to_string());
-    if method == Method::HEAD {
-        return (status, answer).into_response();
-    }
+    let reply = Reply::to(commit, file, method, headers);
+    let Some((start, length)) = reply.wants else { return reply.without_body() };
     if start > 0
         && let Err(err) = content.seek(SeekFrom::Start(start)).await
     {
         return Error::io("read", path, err).into_response();
     }
-    let body = Body::from_stream(ReaderStream::with_capacity(content.take(length), READ_BLOCK));
-    (status, answer, body).into_response()
+    reply.with(Body::from_stream(ReaderStream::with_capacity(content.take(length), READ_BLOCK)))
+}
+
+/// Send a file that's still on Hugging Face, and keep it.
+async fn fetch(app: &App, listing: &Listing, file: &Offered, method: &Method, headers: &HeaderMap) -> Response {
+    let info = &listing.info;
+    let reply = Reply::to(&info.sha, file, method, headers);
+    let Some((start, length)) = reply.wants else { return reply.without_body() };
+    let Some(wanted) = info.files.iter().find(|f| f.path == file.path) else {
+        return Error::not_found("Not found").into_response();
+    };
+    // On its own task, so a program that hangs up doesn't leave a download half started.
+    let (jobs, info, branch, wanted) = (app.jobs.clone(), info.clone(), listing.branch.clone(), wanted.clone());
+    let pinned = listing.pinned;
+    let coming = tokio::spawn(async move { jobs.demand(&info, &branch, pinned, &wanted).await });
+    let body = match coming.await {
+        Ok(Ok(coming)) => Tail::new(coming, start, length).into_body().await,
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(Error::internal(format!("Internal error: {err}"))),
+    };
+    match body {
+        Ok(body) => reply.with(body),
+        Err(err) => Refusal::from(err).into_response(),
+    }
+}
+
+/// How to answer a request for a file, apart from its content.
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    /// First byte and length of what to send, if anything.
+    wants: Option<(u64, u64)>,
+}
+
+impl Reply {
+    fn to(commit: &str, file: &Offered, method: &Method, headers: &HeaderMap) -> Self {
+        let etag = format!("\"{}\"", file.id);
+        let mut answer = HeaderMap::new();
+        let mut set = |name: &'static str, value: &str| {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                answer.insert(name, value);
+            }
+        };
+        set("etag", &etag);
+        set("x-repo-commit", commit);
+        set("accept-ranges", "bytes");
+        // Never a type a browser would open: these files come from strangers.
+        set("content-type", "application/octet-stream");
+        set("content-disposition", "attachment");
+
+        let range = headers.get(header::RANGE).filter(|_| method == Method::GET);
+        let still_same = headers.get(header::IF_RANGE).is_none_or(|v| v.as_bytes() == etag.as_bytes());
+        let range = range.filter(|_| still_same).and_then(|v| parse_range(v.to_str().ok()?, file.size));
+        let (status, start, length) = match range {
+            None => (StatusCode::OK, 0, file.size),
+            Some(None) => {
+                set("content-range", &format!("bytes */{}", file.size));
+                return Self { status: StatusCode::RANGE_NOT_SATISFIABLE, headers: answer, wants: None };
+            }
+            Some(Some((start, end))) => {
+                set("content-range", &format!("bytes {start}-{end}/{}", file.size));
+                (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+            }
+        };
+        set("content-length", &length.to_string());
+        Self { status, headers: answer, wants: (method != Method::HEAD).then_some((start, length)) }
+    }
+
+    fn without_body(self) -> Response {
+        (self.status, self.headers).into_response()
+    }
+
+    fn with(self, body: Body) -> Response {
+        (self.status, self.headers, body).into_response()
+    }
 }
 
 /// First and last byte of a Range header. None: not a range we know, so send everything.
