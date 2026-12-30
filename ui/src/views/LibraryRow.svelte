@@ -41,12 +41,11 @@
     if (!(event.target as Element).closest(".row-side .btn")) open = !open;
   }
 
-  async function fetchUpdate() {
-    const message = model.incomplete ? `Resuming ${model.repo_id}` : `Updating ${model.repo_id}`;
+  async function resume() {
     busy = true;
     await ui.attempt(async () => {
       await library.update(model.name);
-      ui.toast(message);
+      ui.toast(`Resuming ${model.repo_id}`);
     });
     busy = false;
   }
@@ -83,6 +82,7 @@
         <span class="narrow-only"><b>{format.bytes(model.size)}</b></span>
         {#each model.formats as name (name)}<span class="tag blue">{name}</span>{/each}
         {@render tags()}
+        {#if model.note}<span class="row-note" title={model.note}>{model.note}</span>{/if}
         {#if model.pipeline_tag}<span>{format.taskName(model.pipeline_tag)}</span>{/if}
         <span>{model.file_count} files</span>
         {#if model.version_count}
@@ -122,7 +122,12 @@
     </span>
   {:else if update === "available"}<span class="tag warn">update available!</span>
   {:else if update === "current"}<span class="tag ok"><Icon name="check" />up to date</span>
-  {:else if update}<span class="tag danger" title={update.error}>check failed</span>{/if}
+  {:else if typeof update === "object"}<span class="tag danger" title={update.error}>check failed</span>{/if}
+  {#if model.pinned}
+    <span class="tag blue" title={update === "held"
+      ? "There's a newer version on Hugging Face. Unpin this one to update."
+      : "Stays at this version until you unpin it"}><Icon name="pin" />pinned</span>
+  {/if}
   {#if model.upstream?.moved_to}
     <span class="tag" title="On Hugging Face it's now called {model.upstream.moved_to}">renamed</span>
   {/if}
@@ -135,9 +140,9 @@
 
 {#snippet actions()}
   {#if unfinished}
-    <button class="btn sm primary" disabled={busy} onclick={fetchUpdate}><Icon name="retry" />Resume</button>
+    <button class="btn sm primary" disabled={busy} onclick={resume}><Icon name="retry" />Resume</button>
   {:else if update === "available"}
-    <button class="btn sm primary" disabled={busy} onclick={fetchUpdate}><Icon name="down" />Update</button>
+    <button class="btn sm primary" onclick={() => { ui.updating = model; }}><Icon name="down" />Update</button>
   {:else if model.managed && !model.incomplete}
     <button class="btn sm ghost icon wide-only" title="Check for update" disabled={update === "checking"}
             onclick={() => library.checkForUpdate(model.name)}><Icon name="refresh" /></button>
@@ -170,7 +175,7 @@
         <div class="hint">empty folder</div>
       {/each}
       {#if model.managed && !model.incomplete && !model.downloading}<FileCheckBox {model} />{/if}
-      {#if model.version_count}<Versions {model} />{/if}
+      {#if model.sha || model.version_count}<Versions {model} />{/if}
       {#if !model.incomplete && files.length}<LoadElsewhere {model} />{/if}
     {/if}
   </div>

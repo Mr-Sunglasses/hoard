@@ -133,6 +133,12 @@ test("an update keeps the old version, and a removed model is flagged", async ({
   await page.reload(); // still known
   await expect(diary).toContainText("update available!");
   await diary.getByRole("button", { name: "Update" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("from 1111111 to 2222222. 2.0 MB to download.");
+  await expect(dialog.locator(".change", { hasText: "old.json" })).toContainText("removed");
+  await expect(dialog.getByRole("checkbox")).toBeChecked();
+  await dialog.getByRole("button", { name: "Update now" }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(diary).toContainText("1 old version (+2.0 MB)");
   await expect(diary.getByText("update available!")).toHaveCount(0);
 
@@ -168,6 +174,56 @@ test("an update keeps the old version, and a removed model is flagged", async ({
   await diary.getByTitle("Delete", { exact: true }).click();
   await question.getByRole("button", { name: "Delete it" }).click();
   await expect(diary).toHaveCount(0);
+});
+
+test("pick an older version, pin it, write a note, and replace it", async ({ page }) => {
+  await openModel(page, "atlas");
+  const panelBody = panel(page);
+  await expect(panelBody).toContainText("newest version 3333333");
+  await panelBody.getByRole("button", { name: "Other versions" }).click();
+  await panelBody.getByLabel("Version").selectOption({ value: "1".repeat(40) });
+  await expect(panelBody).toContainText("The version you picked will be pinned");
+  await panelBody.getByRole("button", { name: "Add to hoard" }).click();
+  await expect(panelBody).toHaveCount(0);
+
+  await tab(page, "Library");
+  const atlas = row(page, "atlas");
+  await expect(atlas).toContainText("pinned");
+  await atlas.getByTitle("Check for update").click();
+  await expect(atlas.getByTitle("There's a newer version on Hugging Face")).toBeVisible();
+  await expect(atlas.getByRole("button", { name: "Update", exact: true })).toHaveCount(0);
+
+  // The panel doesn't replace it either, but offers the pinned version.
+  await openModel(page, "atlas");
+  await expect(panelBody.getByRole("button", { name: "Add to hoard" })).toBeDisabled();
+  await panelBody.getByRole("button", { name: "Show 1111111" }).click();
+  await expect(panelBody).toContainText("Already on your shelf");
+  await expect(panelBody.getByRole("button", { name: "Add to hoard" })).toBeEnabled();
+  await page.keyboard.press("Escape");
+
+  await tab(page, "Library");
+  await atlas.getByRole("button", { name: "acme / atlas" }).click();
+  await atlas.getByTitle("Write a note").click();
+  await atlas.getByLabel("Note").fill("works with my LoRA");
+  await page.keyboard.press("Enter");
+  await expect(atlas.locator(".row-note")).toHaveText("works with my LoRA");
+  await atlas.getByTitle("Unpin this version").click();
+  await atlas.getByRole("button", { name: "Update", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Edition 3");
+  await expect(dialog.locator(".change", { hasText: "model.safetensors" })).toContainText("1.0 MB → 3.0 MB");
+  await dialog.getByRole("checkbox").uncheck();
+  await expect(dialog).toContainText("It will be replaced for good");
+  await dialog.getByRole("button", { name: "Update now" }).click();
+
+  await expect(atlas.locator(".current-version")).toContainText("3333333");
+  await expect(atlas.locator(".row-note")).toHaveCount(0);
+  await expect(atlas.locator(".version")).toHaveCount(0);
+  await expect(atlas.getByText("old version")).toHaveCount(0);
+
+  await atlas.getByTitle("Delete", { exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete it" }).click();
+  await expect(atlas).toHaveCount(0);
 });
 
 test("downloads queue up, stop and resume", async ({ page }) => {

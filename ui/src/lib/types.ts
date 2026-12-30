@@ -13,6 +13,11 @@ export interface Model {
   downloading: boolean;
   pickle: boolean;
   revision?: string;
+  /** The commit it's at. */
+  sha?: string | null;
+  /** Stays at this version until it's unpinned. */
+  pinned?: boolean;
+  note?: string | null;
   include?: string[] | null;
   license?: string | null;
   pipeline_tag?: string | null;
@@ -42,6 +47,40 @@ export interface Version {
   size: number;
   /** What deleting it frees; the rest is shared with other versions. */
   own_bytes: number;
+  /** Never deleted by Hoard itself. */
+  pinned: boolean;
+  note: string | null;
+}
+
+/** What an update would do. */
+export interface Changes {
+  sha: string;
+  /** False if Hoard doesn't know which files it has; the lists are empty then. */
+  known: boolean;
+  added: Change[];
+  changed: Change[];
+  removed: Change[];
+  download_bytes: number;
+  /** Newest first. Empty if Hugging Face didn't say. */
+  commits: Commit[];
+}
+
+export interface Change {
+  path: string;
+  size: number;
+  old_size?: number;
+}
+
+export interface Commit {
+  sha: string;
+  title: string;
+  date: string | null;
+}
+
+/** The versions of a repo on Hugging Face. */
+export interface History {
+  refs: { branches: { name: string }[]; tags: { name: string }[] };
+  commits: Commit[];
 }
 
 export interface Disk {
@@ -57,6 +96,8 @@ export interface Shelf {
   models: Model[];
   disk: Disk;
   problems: string[];
+  /** Old versions kept per model (KEEP_VERSIONS); null keeps them all. */
+  keep_versions: number | null;
 }
 
 export interface FileEntry {
@@ -81,6 +122,8 @@ export interface Job {
   repo_id: string;
   name: string;
   revision: string;
+  sha: string;
+  pinned: boolean;
   include: string[] | null;
   file_count: number;
   total_bytes: number;
@@ -102,6 +145,10 @@ export interface SearchResult {
 
 export interface Repo {
   id: string;
+  sha: string;
+  /** The version on the shelf, if any. */
+  local_sha: string | null;
+  local_pinned: boolean;
   pipeline_tag: string | null;
   license: string | null;
   gated: boolean | string;

@@ -30,6 +30,22 @@ const REPOS: Record<string, { files: Record<string, Buffer>; gated?: string; iss
 
 /** Changes the tests make: GET /_test/publish, /_test/remove, /_test/bring-back */
 const DIARY = "acme/diary";
+/** acme/atlas always has three versions. */
+const ATLAS = "acme/atlas";
+const atlas = (edition: number) => ({
+  files: { "config.json": text(`{"edition": ${edition}}`), "model.safetensors": weights(edition * MB, 20 + edition) },
+});
+REPOS[ATLAS] = atlas(3);
+const commitOf = (n: number) => String(n).repeat(40);
+
+/** The number of the commit a revision means; a branch is at the latest. */
+function commitNumber(id: string, revision: string) {
+  const newest = id === DIARY ? latest : id === ATLAS ? 3 : 1;
+  return /^(\d)\1{39}$/.test(revision) ? Number(revision[0]) : newest;
+}
+const versionOf = (id: string, revision: string) =>
+  id === ATLAS ? atlas(commitNumber(id, revision)) : REPOS[id]!;
+
 const diary = (day: number) => ({
   files: {
     "README.md": text("# Diary"),
@@ -46,11 +62,12 @@ const TEST_ACTIONS: Record<string, () => void> = {
   "bring-back": () => { removed = false; },
 };
 
-function info(id: string) {
-  const { files, gated, issues } = REPOS[id]!;
+function info(id: string, revision = "main") {
+  const { gated, issues } = REPOS[id]!;
+  const { files } = versionOf(id, revision);
   return {
     id,
-    sha: String(id === DIARY ? latest : 1).repeat(40),
+    sha: commitOf(commitNumber(id, revision)),
     gated: gated ?? false,
     pipeline_tag: "text-generation",
     downloads: 4610,
@@ -94,17 +111,24 @@ createServer((request, response) => {
   if (url.pathname === "/api/models") {
     const query = url.searchParams.get("search") ?? "";
     if (query === "outage") return json(503, {});
-    return json(200, Object.keys(REPOS).filter((id) => id.includes(query)).map(info));
+    return json(200, Object.keys(REPOS).filter((id) => id.includes(query)).map((id) => info(id)));
   }
-  const [, model] = url.pathname.match(/^\/api\/models\/([^/]+\/[^/]+)/) ?? [];
+  const [, repo, what] = url.pathname.match(/^\/api\/models\/([^/]+\/[^/]+)\/(refs|commits)/) ?? [];
+  if (repo && what === "refs") return json(200, { branches: [{ name: "main" }], tags: [], converts: [] });
+  if (repo) {
+    const numbers = Array.from({ length: commitNumber(repo, "main") }, (_, i) => i + 1).reverse();
+    return json(200, numbers.map((n) => ({ id: commitOf(n), title: `Edition ${n}`, date: `2026-01-0${n}T00:00:00.000Z` })));
+  }
+  const [, model, revision] = url.pathname.match(/^\/api\/models\/([^/]+\/[^/]+)(?:\/revision\/([^/]+))?/) ?? [];
   if (model) {
-    if (REPOS[model] && !(model === DIARY && removed)) return json(200, info(model));
+    if (REPOS[model] && !(model === DIARY && removed)) return json(200, info(model, revision));
     response.setHeader("x-error-message", "Invalid username or password.");
     return json(401, {});
   }
 
-  const [, id, path] = url.pathname.match(/^\/([^/]+\/[^/]+)\/resolve\/[^/]+\/(.+)$/) ?? [];
-  const data = REPOS[id ?? ""]?.files[path ?? ""];
+  const [, id = "", at = "", path = ""] = url.pathname.match(/^\/([^/]+\/[^/]+)\/resolve\/([^/]+)\/(.+)$/) ?? [];
+  const files: Record<string, Buffer> = REPOS[id] ? versionOf(id, at).files : {};
+  const data = files[path];
   if (!data) return json(404, {});
   const from = Number(request.headers.range?.match(/^bytes=(\d+)-$/)?.[1] ?? 0);
   response.writeHead(from ? 206 : 200, {

@@ -2,6 +2,7 @@
 
 mod access;
 mod archive;
+mod choices;
 mod common;
 mod downloads;
 mod library;

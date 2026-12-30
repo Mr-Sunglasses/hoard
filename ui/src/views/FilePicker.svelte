@@ -17,7 +17,15 @@
 
   const MAX_QUANT_CHIPS = 8;
 
-  let { repo }: { repo: Repo } = $props();
+  interface Props {
+    repo: Repo;
+    branch: string;
+    /** "" is the newest of the branch. */
+    commit: string;
+    /** Look at the version the model is pinned to instead. */
+    showPinned: () => void;
+  }
+  let { repo, branch, commit, showPinned }: Props = $props();
 
   const paths = $derived(repo.files.map((f) => f.path));
   const weights = $derived(repo.files.filter((f) => isWeight(f.path)));
@@ -43,6 +51,7 @@
   let preset = $state(start.preset);
   let pattern = $state("");
   let starting = $state(false);
+  let keep = $state(library.keepsVersions);
   const selected = new SvelteSet<string>(untrack(() => paths.filter(start.keep)));
 
   const chosen = $derived(repo.files.filter((f) => selected.has(f.path)));
@@ -52,6 +61,11 @@
   // Hoard keeps some space free on the disk (MIN_FREE_GB on the server).
   const usable = $derived(library.disk && Math.max(0, library.disk.free - library.disk.reserve));
   const tooBig = $derived(usable !== null && size > usable);
+
+  /** Another version of this model is on the shelf, and makes way for this one. */
+  const replaces = $derived(repo.in_library && repo.local_sha !== null && repo.local_sha !== repo.sha);
+  /** Only a version someone picked replaces a pinned one. */
+  const heldBack = $derived(replaces && repo.local_pinned && !commit);
 
   function sum(files: FileEntry[]) {
     return files.reduce((total, f) => total + f.size, 0);
@@ -76,7 +90,11 @@
   async function download() {
     starting = true;
     await ui.attempt(async () => {
-      await downloads.start(repo.id, chosen.length === paths.length ? null : chosen.map((f) => f.path));
+      await downloads.start(repo.id, chosen.length === paths.length ? null : chosen.map((f) => f.path), {
+        revision: branch,
+        commit: commit || undefined,
+        keep: replaces ? keep : undefined,
+      });
       ui.toast(`Downloading ${repo.id}`);
       ui.panel = null;
     });
@@ -108,8 +126,30 @@
     </Notice>
   {/if}
 
-  {#if repo.in_library}
+  {#if heldBack}
+    <Notice kind="note" icon="pin">
+      <b>Pinned to version {repo.local_sha!.slice(0, 7)}.</b> Unpin it in the library to get this newer one, or add
+      files to the version you have.<br>
+      <button class="btn sm" onclick={showPinned}>Show {repo.local_sha!.slice(0, 7)}</button>
+    </Notice>
+  {:else if replaces}
+    <Notice kind="info" icon="retry">
+      You have version <b>{repo.local_sha!.slice(0, 7)}</b> of this model. This one, <b>{repo.sha.slice(0, 7)}</b>, takes
+      its place.
+      {#if repo.local_pinned}
+        The one you have is pinned, so it's kept as an old version.
+      {:else}
+        <label class="keep"><input type="checkbox" bind:checked={keep}>Keep the version I have now</label>
+      {/if}
+    </Notice>
+  {:else if repo.in_library}
     <Notice kind="ok" icon="check">Already on your shelf. Ticked files that are missing will be added.</Notice>
+  {/if}
+
+  {#if commit}
+    <Notice kind="info" icon="pin">
+      The version you picked will be pinned: Hoard stays there until you unpin it in the library.
+    </Notice>
   {/if}
 
   {#if ggufCount > 1}
@@ -162,7 +202,7 @@
       {/if}
     </div>
   </div>
-  <button class="btn primary" disabled={nothingChosen || tooBig || starting} onclick={download}>
+  <button class="btn primary" disabled={nothingChosen || tooBig || starting || heldBack} onclick={download}>
     <Icon name="down" />Add to hoard
   </button>
 </div>

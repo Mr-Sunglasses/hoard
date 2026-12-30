@@ -1,5 +1,6 @@
 <!-- Model panel: repo facts, helpful notices, and the file picker. -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import Avatar from "../components/Avatar.svelte";
   import ErrorBox from "../components/ErrorBox.svelte";
   import Icon from "../components/Icon.svelte";
@@ -10,22 +11,31 @@
   import { token } from "../state/token.svelte.ts";
   import { ui } from "../state/ui.svelte.ts";
   import FilePicker from "./FilePicker.svelte";
+  import VersionPicker from "./VersionPicker.svelte";
 
   let { repoId }: { repoId: string } = $props();
 
   let repo = $state.raw<Repo | null>(null);
   let error = $state("");
+  let branch = $state("main");
+  /** "" is the newest of the branch. */
+  let commit = $state("");
 
   const id = $derived(repo?.id ?? repoId);
   const [org, name] = $derived(format.splitRepoId(id));
 
-  // The panel is made anew for every model, so this runs once per repo.
+  $effect(() => { if (!untrack(() => token.current)) void token.load(); });
+
+  // The panel is made anew for every model, so this runs once per version someone looks at.
   $effect(() => {
-    if (!token.current) void token.load();
-    api.get<Repo>(withQuery("/api/repo", { repo_id: repoId })).then(
-      (found) => { repo = found; },
-      (e) => { error = errorText(e); },
+    let outdated = false;
+    repo = null;
+    error = "";
+    api.get<Repo>(withQuery("/api/repo", { repo_id: repoId, revision: commit || branch })).then(
+      (found) => { if (!outdated) repo = found; },
+      (e) => { if (!outdated) error = errorText(e); },
     );
+    return () => { outdated = true; };
   });
 </script>
 
@@ -45,10 +55,11 @@
       {@render fact("whole repo", format.bytes(repo.files.reduce((sum, f) => sum + f.size, 0)))}
     </div>
   {/if}
+  <VersionPicker {repoId} bind:branch bind:commit sha={repo?.sha} />
 </div>
 
 {#if repo}
-  <FilePicker {repo} />
+  <FilePicker {repo} {branch} {commit} showPinned={() => { commit = repo?.local_sha ?? ""; }} />
 {:else}
   <div class="panel-body">
     {#if error}<ErrorBox message={error} />{:else}<Loading text="reading the file list" />{/if}

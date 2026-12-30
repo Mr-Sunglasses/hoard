@@ -21,7 +21,7 @@ src/
 ├── jobs.rs        download jobs: queue, retries, saved to /config/jobs.json
 ├── download.rs    fetching one file: resume, retry, verify
 ├── verify.rs      checking saved files against their checksums
-├── versions.rs    old versions: keep, restore, delete
+├── versions.rs    old versions: keep, restore, delete, pin
 ├── upstream.rs    the daily question to Hugging Face: updates, renames, removed models
 ├── mirror.rs      Hoard as a Hugging Face for other programs
 ├── claims.rs      one download, check or delete per model at a time
@@ -88,6 +88,7 @@ Each repo is saved to `/models/<org>__<name>/` with its own file layout, plus th
 
 - `revision` is the branch you asked for; `sha` is the commit you have. Update checks compare the two.
 - `include` is the file selection (`null` means the whole repo). Downloading more files into a model merges them into it, so updates refresh everything. The model card and license files at the top of the repo (`README`, `LICENSE`, `NOTICE`, `USE_POLICY`…) are added to every selection.
+- `pinned` and `note` are there if someone set them. They belong to the version, so they move with it. `keep` is the choice made for an unfinished update.
 - `files` holds every selected file with the checksum it was verified against: `sha256:` for large (LFS) files, `git:` (the git blob id) for the rest. Models from before version 1.0 don't have it until their first **Check files** or update.
 
 The library is a scan of that folder, remembered for five minutes and redone whenever Hoard changes a model. Folders without `.hoard.json` are listed as *added by hand*. Hidden folders (like `.hf-home`, the Hugging Face cache) are skipped.
@@ -124,8 +125,10 @@ A running download stops if free space falls below half of `MIN_FREE_GB`, in cas
 When an update starts, `versions.rs` first keeps the current version as `.hoard-versions/<commit>/`. The files in it are hard links: second names for the same data, so this is instant and takes no space. The download then puts new files in place by renaming them, which leaves the old data to the old version. Files that didn't change stay shared.
 
 - The copy is built under a temporary name and renamed when complete, so a crash never leaves half a version.
-- Only versions someone could use are kept: not a first download that never finished, nor the mix of two versions an interrupted update leaves (the one before it was kept already). If the update ends without changing anything, or loses nothing (it only adds files), there's no old version.
+- Only versions someone could use are kept: not a first download that never finished, nor the mix of two versions an interrupted update leaves (the one before it was kept already). If the update ends without changing anything, or loses nothing (it only adds files), there's no old version, except one that's pinned or has a note.
 - Files that left the repo are removed from the current version, since the old one has them.
+- **Pinned** versions are never replaced or deleted without being asked: updates are refused while one is current, an explicitly picked commit keeps it as an old version, and `KEEP_VERSIONS` skips it. Picking a commit pins it, or the next update would undo the choice.
+- **Keep or replace** can be chosen per update. The choice is saved in `.hoard.json` until the update is finished, so it survives a stop or a restart. Choosing to replace also deletes files that left the repo, if Hoard downloaded them. After any explicit choice at least one old version stays, so `KEEP_VERSIONS=0` doesn't delete what someone just asked to keep.
 - **Going back** swaps the two, the same way and without internet. An update looks in the old versions before downloading: a file with the right checksum is taken from there.
 - **Repair** puts the good file into every version that shared the damaged one.
 - If the disk can't make hard links, the update fails before changing anything and says so. `KEEP_VERSIONS=0` turns all this off.
@@ -206,6 +209,6 @@ Svelte 5 with runes, in TypeScript. Vite builds it to static files that go insid
 
 - Downloads use plain HTTPS, not Hugging Face's Xet protocol.
 - Old versions need a disk with hard links. Editing a model file in place changes it in every version that shares it.
-- With `KEEP_VERSIONS=0`, files deleted from a repo upstream stay on disk after an update.
+- With `KEEP_VERSIONS=0`, files deleted from a repo upstream stay on disk after an update, unless you chose to replace the old version yourself.
 - Library summaries are cached for 5 minutes, so changes made outside Hoard can take that long to show up (`GET /api/library?refresh=true` rescans at once). Whether the folders are writable is tested by writing a file, so once that passes it isn't tested again until a restart.
 - Search covers models only, not datasets or Spaces.

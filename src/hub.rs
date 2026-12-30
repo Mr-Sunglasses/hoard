@@ -30,6 +30,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Hugging Face limits how often a token may be looked up, and the UI asks on every page load.
 const OWNER_CACHE: Duration = Duration::from_secs(600);
 
+/// How far back the list of commits goes.
+const COMMITS: u32 = 50;
+
 const URL_PART: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
 pub struct Hub {
@@ -113,6 +116,30 @@ pub enum Found {
     Yes { id: String, sha: String },
     /// Deleted, taken down, or private now. Hugging Face doesn't say which.
     Gone,
+}
+
+/// One commit of a repo.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Commit {
+    #[serde(rename(deserialize = "id"))]
+    pub sha: String,
+    #[serde(default)]
+    title: String,
+    date: Option<String>,
+}
+
+/// The names a repo gives to commits.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Refs {
+    #[serde(default)]
+    branches: Vec<Ref>,
+    #[serde(default)]
+    tags: Vec<Ref>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Ref {
+    name: String,
 }
 
 // What Hugging Face sends for one model.
@@ -301,6 +328,23 @@ impl Hub {
             Some(sha) => Ok(Found::Yes { id: model.id, sha }),
             None => Err(bad_gateway("Hugging Face didn't say which commit this is")),
         }
+    }
+
+    /// The latest commits of a branch, newest first.
+    pub async fn commits(&self, repo_id: &str, revision: &str) -> Result<Vec<Commit>> {
+        self.about_repo(repo_id, &format!("commits/{}?limit={COMMITS}", encode(revision))).await
+    }
+
+    pub async fn refs(&self, repo_id: &str) -> Result<Refs> {
+        self.about_repo(repo_id, "refs").await
+    }
+
+    async fn about_repo<T: serde::de::DeserializeOwned>(&self, repo_id: &str, what: &str) -> Result<T> {
+        if !is_repo_id(repo_id) {
+            return Err(Error::bad_request("That isn't a valid repo id. It should look like org/name"));
+        }
+        let request = self.get(format!("{}/api/models/{repo_id}/{what}", self.endpoint)).timeout(API_TIMEOUT);
+        read_json(check(send(request).await?)?).await
     }
 
     /// Start fetching one file at an exact commit, from byte `offset` on.

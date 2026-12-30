@@ -2,7 +2,7 @@
 <script module lang="ts">
   export type IconName =
     | "cube" | "search" | "down" | "trash" | "refresh" | "ext" | "x" | "chev" | "file" | "sun" | "moon"
-    | "alert" | "check" | "lock" | "heart" | "retry" | "sliders" | "key" | "eye";
+    | "alert" | "check" | "lock" | "heart" | "retry" | "sliders" | "key" | "eye" | "pin" | "pencil";
 </script>
 
 <script lang="ts">

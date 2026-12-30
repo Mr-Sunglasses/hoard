@@ -8,6 +8,7 @@
   import ConfirmDialog from "../views/ConfirmDialog.svelte";
   import ModelPanel from "../views/ModelPanel.svelte";
   import Settings from "../views/Settings.svelte";
+  import UpdateDialog from "../views/UpdateDialog.svelte";
   import Icon from "./Icon.svelte";
 
   const time = (ms: number) => (prefersReducedMotion.current ? 0 : ms);
@@ -57,6 +58,14 @@
        transition:settle {@attach holdFocus}>
     <span class="tape"></span>
     <Settings />
+  </div>
+{/if}
+
+{#if ui.updating}
+  <div class="modal wide sk" role="dialog" aria-modal="true" aria-label="Update {ui.updating.repo_id}" tabindex="-1"
+       transition:settle {@attach holdFocus}>
+    <span class="tape"></span>
+    <UpdateDialog model={ui.updating} />
   </div>
 {/if}
 

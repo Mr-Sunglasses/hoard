@@ -212,3 +212,32 @@ main { max-width: 1120px; margin: 0 auto; padding: 18px 16px 90px; }
 .files .version { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
 .files .version .about { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
 .files .version .hint { padding: 0; word-break: normal; }
+.files .version,
+.files .current-version { flex-wrap: wrap; }
+.files .current-version { display: flex; align-items: center; gap: 8px; padding: 4px 8px; }
+.files .current-version .about { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+.files .current-version .hint { padding: 0; word-break: normal; }
+.files .versions .btn.on { background: var(--hl); color: var(--ink); }
+.files .versions .note-form { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.files .versions .version-note { flex: 1 1 100%; font: 700 21px/1.1 var(--font-hand); word-break: break-word; }
+.row-note { max-width: 320px; overflow: hidden; font: 700 20px/1.1 var(--font-hand); text-overflow: ellipsis; white-space: nowrap; }
+
+/* before an update */
+.changes { max-height: 40vh; margin-bottom: 14px; overflow: auto; }
+.changes .commits { margin: 0 0 10px; padding-left: 20px; }
+.changes .commits li { word-break: break-word; }
+.changes .change { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
+.changes .change .path { flex: 1; min-width: 0; word-break: break-all; }
+.changes .change .size { color: var(--ink-soft); white-space: nowrap; }
+.changes .hint,
+.modal .when { color: var(--ink-faint); }
+.modal .keep { margin-bottom: 18px; }
+.modal .keep .path { word-break: normal; }
+.modal .keep .when { display: block; font-size: 16px; }
+.notice .keep { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--ink); cursor: pointer; }
+
+/* another version in the model panel */
+.version-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; color: var(--ink-soft); }
+.version-picker .commit { flex: 1; min-width: 0; }
+.version-picker .select { max-width: 100%; }
+.version-picker select { width: 100%; text-overflow: ellipsis; }

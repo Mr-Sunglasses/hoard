@@ -29,8 +29,10 @@
   }
 
   const stop = () => act(() => downloads.stop(job), "Download stopped");
-  const resume = () =>
-    act(() => downloads.start(job.repo_id, job.include, job.revision), `Resuming ${job.repo_id}`);
+  const resume = () => {
+    const version = { revision: job.revision, commit: job.pinned ? job.sha : undefined };
+    return act(() => downloads.start(job.repo_id, job.include, version), `Resuming ${job.repo_id}`);
+  };
 </script>
 
 <div class="item">
