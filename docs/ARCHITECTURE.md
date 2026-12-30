@@ -52,7 +52,7 @@ Routes stay thin: they check input and call `hub`, `storage`, `jobs` or `verify`
 
 ## Run it locally
 
-Install [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24.
+Install [Rust](https://rustup.rs/), a C compiler and [Node.js](https://nodejs.org/) 24 or newer.
 
 ```bash
 (cd ui && npm ci && npm run build)
