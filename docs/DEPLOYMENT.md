@@ -235,7 +235,7 @@ All the settings below work as environment variables.
 | `BIND_ADDRESS` / `PORT` | `0.0.0.0` / `8080` | Where the published port listens (Compose only). |
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused, and a running one stops if free space drops below half of it. |
-| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. A lower number takes effect at a model's next update. Needs a disk with hard links. |
+| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. You can choose otherwise at each update, and pinned versions always stay and don't count. A lower number takes effect at a model's next update. Needs a disk with hard links. |
 | `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
 | `MODELS_DIR` / `CONFIG_DIR` | `/models` / `/config` | Where models and settings live. Change the volumes instead when using Docker. |
 | `LISTEN` | `0.0.0.0:8080` | The address and port the program itself listens on. With Docker, use `BIND_ADDRESS` and `PORT` instead. |

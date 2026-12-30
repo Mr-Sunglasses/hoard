@@ -10,6 +10,15 @@ const ACTIVE = ["queued", "downloading", "retrying"];
 
 export const isActive = (job: Job) => ACTIVE.includes(job.status);
 
+export interface Wanted {
+  /** The branch to follow. */
+  revision?: string;
+  /** An exact commit, which pins the model to it. */
+  commit?: string;
+  /** Keep the version this replaces? */
+  keep?: boolean;
+}
+
 class Downloads {
   jobs = $state.raw<Job[]>([]);
   /** Bytes per second, by job id. */
@@ -61,8 +70,8 @@ class Downloads {
     this.rates = rates;
   }
 
-  async start(repoId: string, include: string[] | null, revision = "") {
-    const job = await api.post<Job>("/api/downloads", { repo_id: repoId, include, revision });
+  async start(repoId: string, include: string[] | null, version: Wanted = {}) {
+    const job = await api.post<Job>("/api/downloads", { repo_id: repoId, include, ...version });
     library.forget(job.name);
     void library.load();
     await this.poll();

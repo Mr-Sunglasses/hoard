@@ -42,6 +42,9 @@ pub enum Mood {
     Down,
 }
 
+/// (path, content)
+pub type Files = Vec<(String, Vec<u8>)>;
+
 pub struct Fake {
     pub mood: Mood,
     pub sha: String,
@@ -49,7 +52,9 @@ pub struct Fake {
     pub gone: bool,
     /// The model was renamed to this.
     pub new_id: Option<String>,
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: Files,
+    /// Earlier commits and their files, oldest first.
+    pub history: Vec<(String, Files)>,
     /// (path, offset) of every file request.
     pub requests: Vec<(String, u64)>,
     /// The Authorization header of file requests: (at Hugging Face, at the CDN).
@@ -58,8 +63,20 @@ pub struct Fake {
 
 type Shared = Arc<Mutex<Fake>>;
 
-async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(String, String, String)>) -> Response {
+impl Fake {
+    /// The commit a revision means, and its files. Anything unknown is a branch.
+    fn at(&self, revision: &str) -> (&str, &[(String, Vec<u8>)]) {
+        let old = self.history.iter().find(|(sha, _)| sha == revision);
+        old.map_or((&self.sha, &self.files), |(sha, files)| (sha, files))
+    }
+}
+
+async fn model_info(
+    State(fake): State<Shared>,
+    Path((org, name, revision)): Path<(String, String, String)>,
+) -> Response {
     let fake = fake.lock().unwrap();
+    let (sha, files) = fake.at(&revision);
     if fake.mood == Mood::Down {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -67,8 +84,7 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
         // Like the real one.
         return (StatusCode::UNAUTHORIZED, [("x-error-message", "Invalid username or password.")]).into_response();
     }
-    let files: Vec<_> = fake
-        .files
+    let files: Vec<_> = files
         .iter()
         .map(|(path, data)| {
             let blob = hex(&Sha1::digest([format!("blob {}\0", data.len()).as_bytes(), data].concat()));
@@ -79,7 +95,7 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
             file
         })
         .collect();
-    let info = json!({ "id": fake.new_id.clone().unwrap_or(format!("{org}/{name}")), "sha": fake.sha, "gated": fake.mood == Mood::Gated, "siblings": files,
+    let info = json!({ "id": fake.new_id.clone().unwrap_or(format!("{org}/{name}")), "sha": sha, "gated": fake.mood == Mood::Gated, "siblings": files,
         "cardData": { "license": ["mit", "other"] }, "pipeline_tag": "text-generation", "likes": 5,
         "securityRepoStatus": { "scansDone": true, "filesWithIssues": [{ "path": "a.bin", "level": "unsafe" }] } });
     Json(info).into_response()
@@ -87,7 +103,7 @@ async fn model_info(State(fake): State<Shared>, Path((org, name, _)): Path<(Stri
 
 async fn file(
     State(fake): State<Shared>,
-    Path((_, _, _, path)): Path<(String, String, String, String)>,
+    Path((_, _, revision, path)): Path<(String, String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let mut fake = fake.lock().unwrap();
@@ -106,7 +122,7 @@ async fn file(
         Mood::Gated => return (StatusCode::FORBIDDEN, [("x-error-code", "GatedRepo")]).into_response(),
         _ => {}
     }
-    let Some((_, data)) = fake.files.iter().find(|(p, _)| *p == path) else {
+    let Some((_, data)) = fake.at(&revision).1.iter().find(|(p, _)| *p == path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut data = data.clone();
@@ -155,6 +171,22 @@ async fn cdn(State(fake): State<Shared>, Path(path): Path<String>, headers: Head
 
 fn authorization(headers: &HeaderMap) -> Option<String> {
     Some(headers.get(header::AUTHORIZATION)?.to_str().unwrap().to_owned())
+}
+
+async fn commits(State(fake): State<Shared>) -> Response {
+    let fake = fake.lock().unwrap();
+    if fake.mood == Mood::Down {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let shas = std::iter::once(&fake.sha).chain(fake.history.iter().rev().map(|(sha, _)| sha));
+    let commit =
+        |sha| json!({ "id": sha, "title": format!("Commit {sha}"), "date": "2026-01-01T00:00:00.000Z", "authors": [] });
+    Json(shas.map(commit).collect::<Vec<_>>()).into_response()
+}
+
+async fn refs() -> Json<Value> {
+    Json(json!({ "tags": [], "converts": [], "branches": [
+        { "name": "main", "ref": "refs/heads/main", "targetCommit": "x" }, { "name": "fp16", "ref": "refs/heads/fp16", "targetCommit": "y" }] }))
 }
 
 async fn whoami(State(fake): State<Shared>, headers: HeaderMap) -> Response {
@@ -213,12 +245,15 @@ impl World {
                 ("model.safetensors".into(), data(1, 300_000)),
                 ("onnx/model.onnx".into(), data(2, 100_000)),
             ],
+            history: vec![],
             requests: vec![],
             tokens: (None, None),
         }));
         let hub = Router::new()
             .route("/api/models", get(search))
             .route("/api/models/{org}/{name}/revision/{revision}", get(model_info))
+            .route("/api/models/{org}/{name}/commits/{revision}", get(commits))
+            .route("/api/models/{org}/{name}/refs", get(refs))
             .route("/api/whoami-v2", get(whoami))
             .route("/cdn/{*path}", get(cdn))
             .route("/{org}/{name}/resolve/{sha}/{*path}", get(file))
@@ -264,9 +299,12 @@ impl World {
     }
 
     /// The repo's next commit.
-    pub fn publish(&self, sha: &str, change: impl FnOnce(&mut Vec<(String, Vec<u8>)>)) {
+    pub fn publish(&self, sha: &str, change: impl FnOnce(&mut Files)) {
         let mut fake = self.fake.lock().unwrap();
-        fake.sha = sha.into();
+        let before = (std::mem::replace(&mut fake.sha, sha.into()), fake.files.clone());
+        if before.0 != sha {
+            fake.history.push(before);
+        }
         change(&mut fake.files);
     }
 

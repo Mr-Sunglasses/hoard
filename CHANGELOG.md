@@ -17,6 +17,9 @@ The first release with published images.
 
 - Other computers can load models from Hoard as if it were Hugging Face: set `HF_ENDPOINT` to Hoard's address. Works offline with `huggingface_hub`, transformers and llama.cpp.
 - Updating a model keeps the version you had. Go back to it from the library, also offline, or delete it. Unchanged files are stored once. `KEEP_VERSIONS` limits how many are kept.
+- Pin a version so Hoard never replaces or deletes it by itself, and write notes on versions.
+- **Update** first shows what changed and how much there is to download, and lets you keep or replace the version you have.
+- Download another branch or an older commit of a model, from **Other versions** in its panel.
 - The model card and license are saved with every model, whichever files you pick.
 - Models that disappear from Hugging Face are tagged, with a warning before you delete one. Hoard checks once a day (`CHECK_EVERY_HOURS`), which also finds updates.
 - Docker images for amd64 and arm64 at `ghcr.io/mr-sunglasses/hoard`, with signed build provenance and an SBOM.

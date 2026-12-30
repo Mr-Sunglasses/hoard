@@ -42,7 +42,12 @@ pub struct VersionView {
     size: u64,
     /// What deleting it would free. The rest is shared with other versions.
     own_bytes: u64,
+    pinned: bool,
+    note: Option<String>,
 }
+
+/// A note is a reminder, not a document.
+const NOTE_LENGTH: usize = 200;
 
 /// Stands in for a commit nobody wrote down.
 const UNKNOWN: &str = "0000000000000000000000000000000000000000";
@@ -50,7 +55,7 @@ const UNKNOWN: &str = "0000000000000000000000000000000000000000";
 type Files = BTreeMap<String, FileRecord>;
 
 /// A commit id is a hash, so it can't be a path that leads elsewhere.
-fn is_sha(name: &str) -> bool {
+pub fn is_sha(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -72,6 +77,26 @@ pub fn list(model: &Path) -> Vec<Version> {
 fn find(model: &Path, sha: &str) -> Result<Version> {
     let version = list(model).into_iter().find(|v| v.sha == sha);
     version.ok_or_else(|| Error::not_found("This version isn't on the shelf"))
+}
+
+/// Pin the current or an old version, or write a note on it. None leaves things as they are.
+pub fn annotate(model: &Path, sha: &str, pinned: Option<bool>, note: Option<&str>) -> Result<()> {
+    let current = storage::read_meta(model).filter(|meta| meta.sha.as_deref() == Some(sha));
+    let (dir, mut meta) = match current {
+        Some(meta) => (model.to_owned(), meta),
+        None => find(model, sha).map(|v| (v.dir, v.meta))?,
+    };
+    if let Some(pinned) = pinned {
+        meta.pinned = pinned;
+    }
+    if let Some(note) = note {
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if note.chars().count() > NOTE_LENGTH {
+            return Err(Error::bad_request(format!("A note can have up to {NOTE_LENGTH} characters")));
+        }
+        meta.note = (!note.is_empty()).then_some(note);
+    }
+    storage::write_meta(&dir, &meta).map_err(|err| Error::io("write to", &dir, err))
 }
 
 /// Is this a version someone used? Not if its first download never finished, or if an unfinished
@@ -122,7 +147,7 @@ pub fn keep(model: &Path, meta: &Meta) -> Result<PathBuf> {
                 result => result?,
             }
         }
-        storage::write_meta(&staging, &Meta { kept_at: Some(now), ..meta.clone() })?;
+        storage::write_meta(&staging, &Meta { kept_at: Some(now), keep: None, ..meta.clone() })?;
         let target = model.join(VERSIONS_DIR).join(sha);
         remove_dir(&target)?;
         fs::rename(&staging, &target)?;
@@ -176,15 +201,17 @@ pub fn by_content(model: &Path) -> HashMap<FileRecord, PathBuf> {
     found
 }
 
-/// Remove files the new version no longer has, if an old version still holds them.
-/// Files Hoard didn't download are never touched.
-pub fn remove_dropped(model: &Path, old: &Files, new: &Files) {
+/// Remove files the new version no longer has, if an old version still holds them. With `for_good`,
+/// also if none does. Files Hoard didn't download are never touched.
+pub fn remove_dropped(model: &Path, old: &Files, new: &Files, for_good: bool) {
     let versions = list(model);
     for (path, record) in old.iter().filter(|(path, _)| !new.contains_key(*path) && storage::is_safe_path(path)) {
         let held = versions
             .iter()
             .any(|v| v.meta.files.get(path) == Some(record) && v.dir.join(path).symlink_metadata().is_ok());
-        if held && fs::remove_file(model.join(path)).is_ok() {
+        let expendable = held
+            || for_good && fs::symlink_metadata(model.join(path)).is_ok_and(|m| m.is_file() && m.len() == record.size);
+        if expendable && fs::remove_file(model.join(path)).is_ok() {
             let parents = Path::new(path).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty());
             for parent in parents {
                 let _ = fs::remove_dir(model.join(parent)); // only if empty
@@ -225,7 +252,7 @@ pub fn restore(model: &Path, sha: &str) -> Result<()> {
         }
     }
     if let Some(current) = current {
-        remove_dropped(model, &current.files, &restored.files);
+        remove_dropped(model, &current.files, &restored.files, false);
     }
     storage::write_meta(model, &restored).map_err(failed)?;
     storage::clean_parts(model);
@@ -252,9 +279,9 @@ pub fn drop_duplicate(model: &Path, current: &Meta) {
     }
 }
 
-/// Delete the oldest versions beyond the limit.
+/// Delete the oldest versions beyond the limit. Pinned ones stay, and don't count.
 pub fn prune(model: &Path, limit: usize) {
-    for version in list(model).into_iter().skip(limit) {
+    for version in list(model).into_iter().filter(|v| !v.meta.pinned).skip(limit) {
         tracing::info!("deleting the old version {}", version.dir.display());
         if let Err(err) = delete_dir(model, &version.dir) {
             tracing::warn!("{}", err.message);
@@ -307,6 +334,8 @@ pub fn views(model: &Path) -> Vec<VersionView> {
             path: version.dir.to_string_lossy().into_owned(),
             sha: version.sha,
             downloaded_at: version.meta.downloaded_at,
+            pinned: version.meta.pinned,
+            note: version.meta.note,
             file_count: storage::list_files(&version.dir).len(),
             size: storage::list_files(&version.dir).iter().map(|f| f.size).sum(),
             own_bytes: files.iter().filter(|(inode, _)| names[*inode] == 1).map(|(_, size)| size).sum(),

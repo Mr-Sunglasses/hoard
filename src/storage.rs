@@ -111,6 +111,16 @@ pub struct Meta {
     /// In an old version: when a newer one took its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<String>,
+    /// Someone wants exactly this version: Hoard doesn't replace or delete it by itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// What someone wrote down about this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// While an update is unfinished: should it keep the version it replaces? None means
+    /// KEEP_VERSIONS decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
     /// Every selected file, once it's in place and verified.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, FileRecord>,
@@ -273,6 +283,7 @@ fn summarize(dir: &Path) -> Map<String, Value> {
     };
     entry.remove("files"); // checksums: too long for a listing
     entry.remove("mixed"); // only matters to the next update
+    entry.remove("keep"); // the same
     let (version_count, version_bytes) = versions::totals(dir);
     let repo_id = meta.as_ref().map_or_else(|| name.replace("__", "/"), |m| m.repo_id.clone());
     for (key, value) in [

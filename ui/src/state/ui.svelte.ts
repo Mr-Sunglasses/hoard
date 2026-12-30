@@ -1,6 +1,7 @@
 // What's on screen: the tab, the theme, open overlays and toasts.
 
 import { errorText, storage } from "../lib/api.ts";
+import type { Model } from "../lib/types.ts";
 
 export const TABS = ["library", "browse", "downloads"] as const;
 export type Tab = (typeof TABS)[number];
@@ -32,7 +33,9 @@ class Ui {
   panel = $state<string | null>(null);
   settingsOpen = $state(false);
   question = $state<Question | null>(null);
-  modalOpen = $derived(this.settingsOpen || this.question !== null);
+  /** The model whose update is being decided on. */
+  updating = $state.raw<Model | null>(null);
+  modalOpen = $derived(this.settingsOpen || this.question !== null || this.updating !== null);
 
   constructor() {
     // Follow the system until the user picks a theme themselves.
@@ -86,6 +89,7 @@ class Ui {
   /** Close whatever is on top: a dialog first, then the model panel. */
   closeTopmost() {
     if (this.question) this.question.answer(false);
+    else if (this.updating) this.updating = null;
     else if (this.settingsOpen) this.settingsOpen = false;
     else this.panel = null;
   }

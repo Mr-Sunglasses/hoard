@@ -124,6 +124,9 @@ pub struct JobView {
     retry_at: Option<String>,
     started_at: String,
     finished_at: Option<String>,
+    /// Stays at `sha`, so resuming it must too.
+    #[serde(default)]
+    pinned: bool,
 }
 
 /// A job in jobs.json. The extra fields are only needed to continue it.
@@ -179,6 +182,7 @@ impl Job {
             retry_at: state.retry_at,
             started_at: self.started_at.clone(),
             finished_at: state.finished_at,
+            pinned: self.meta.pinned,
         }
     }
 
@@ -201,6 +205,7 @@ fn now() -> String {
 }
 
 /// What to download.
+#[derive(Default)]
 pub struct Request<'a> {
     pub repo_id: &'a str,
     /// The model's folder, if it's already on the shelf. Its repo may have been renamed since.
@@ -208,10 +213,39 @@ pub struct Request<'a> {
     /// The branch to follow.
     pub revision: &'a str,
     pub include: Option<Vec<String>>,
-    /// Stay at this commit instead of the branch's latest.
-    pub pin: Option<&'a str>,
+    /// Take this commit instead of the branch's latest.
+    pub commit: Option<&'a str>,
+    /// Someone picked that commit, so pin it: otherwise the next update would undo the choice.
+    pub pinned: bool,
+    /// Keep the version this replaces? None means KEEP_VERSIONS decides.
+    pub keep: Option<bool>,
     /// Files to fetch anew. The old ones stay until their replacements are verified.
     pub again: Vec<String>,
+}
+
+/// What an update would do.
+#[derive(Serialize)]
+pub struct Changes {
+    /// The commit it would download.
+    pub sha: String,
+    /// False if Hoard doesn't know which files it has (models saved before version 1.0).
+    /// The lists are empty then.
+    known: bool,
+    added: Vec<Change>,
+    changed: Vec<Change>,
+    removed: Vec<Change>,
+    /// What isn't on disk yet, not even in an old version.
+    download_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Change {
+    path: String,
+    /// In the new version, or the last one if the file is gone.
+    size: u64,
+    /// The size it has now, if it's changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_size: Option<u64>,
 }
 
 pub struct Jobs {
@@ -283,7 +317,7 @@ impl Jobs {
         if request.include.as_ref().is_some_and(Vec::is_empty) {
             return Err(Error::bad_request("No files selected"));
         }
-        let info = self.hub.model_info(request.repo_id, request.pin.unwrap_or(request.revision)).await?;
+        let info = self.hub.model_info(request.repo_id, request.commit.unwrap_or(request.revision)).await?;
         let name = match request.folder {
             Some(folder) => folder.to_owned(),
             None => {
@@ -294,11 +328,8 @@ impl Jobs {
         let claim = self.claims.claim(&name, Use::Download)?;
 
         let dir = self.config.models_dir.join(&name);
-        let (revision, include, again) = (request.revision.to_owned(), request.include, request.again);
-        let (shelf, renamed) = (self.shelf.clone(), request.folder.is_some());
-        let (job, free) =
-            blocking(move || Ok((plan(&dir, name, info, revision, include, again, renamed)?, shelf.disk()?.free)))
-                .await?;
+        let (shelf, wish) = (self.shelf.clone(), Wish::from(request));
+        let (job, free) = blocking(move || Ok((plan(&dir, name, info, wish)?, shelf.disk()?.free))).await?;
 
         let job = Arc::new(job);
         {
@@ -311,6 +342,18 @@ impl Jobs {
         self.launch(job.clone(), claim).await;
         self.save();
         Ok(job.view())
+    }
+
+    /// What updating a model on the shelf would change. Downloads nothing.
+    pub async fn preview(&self, folder: &str, meta: Meta) -> Result<Changes> {
+        let info = self.hub.model_info(&meta.repo_id, &meta.revision).await?;
+        let (dir, name) = (self.config.models_dir.join(folder), folder.to_owned());
+        blocking(move || {
+            let wish = Wish { revision: meta.revision, include: meta.include, folder_known: true, ..Wish::default() };
+            let job = plan(&dir, name, info, wish)?;
+            Ok(Changes::between(&meta.files, &job))
+        })
+        .await
     }
 
     /// Get in line for a slot, and run the job in the background once it's its turn.
@@ -576,24 +619,51 @@ fn check_space(needed: u64, pending: u64, free: u64, reserve: u64) -> Result<()>
     ))
 }
 
-/// Work out what to fetch. Changes nothing yet.
-fn plan(
-    dir: &Path,
-    name: String,
-    info: ModelInfo,
+/// The parts of a request that matter once the repo's files are known.
+#[derive(Default)]
+struct Wish {
     revision: String,
     include: Option<Vec<String>>,
     again: Vec<String>,
-    may_be_renamed: bool,
-) -> Result<Job> {
+    /// It's about a folder on the shelf, whose repo may have been renamed.
+    folder_known: bool,
+    exact_commit: bool,
+    pinned: bool,
+    keep: Option<bool>,
+}
+
+impl From<Request<'_>> for Wish {
+    fn from(request: Request<'_>) -> Self {
+        Self {
+            revision: request.revision.to_owned(),
+            include: request.include,
+            again: request.again,
+            folder_known: request.folder.is_some(),
+            exact_commit: request.commit.is_some(),
+            pinned: request.pinned,
+            keep: request.keep,
+        }
+    }
+}
+
+/// Work out what to fetch. Changes nothing yet.
+fn plan(dir: &Path, name: String, info: ModelInfo, wish: Wish) -> Result<Job> {
+    let Wish { revision, include, again, .. } = wish;
     if !info.files.iter().any(|f| selection::selected(&f.path, include.as_deref())) {
         return Err(Error::bad_request("No files in this repo match the selection"));
     }
     let previous = storage::read_meta(dir);
     let include = match &previous {
         // "a__b/c" and "a/b__c" would share a folder.
-        Some(meta) if meta.repo_id != info.id && !may_be_renamed => {
+        Some(meta) if meta.repo_id != info.id && !wish.folder_known => {
             return Err(Error::conflict(format!("The folder {name} already holds {}", meta.repo_id)));
+        }
+        Some(Meta { pinned: true, sha: Some(sha), .. }) if *sha != info.sha && !wish.exact_commit => {
+            return Err(Error::conflict(format!(
+                "This model is pinned to version {}, and this would replace it with a newer one. Unpin it in the \
+                 library first.",
+                sha.get(..7).unwrap_or(sha)
+            )));
         }
         Some(meta) => selection::merge(meta.include.as_deref(), include.as_deref()),
         None => include,
@@ -609,6 +679,13 @@ fn plan(
     let have: u64 = done.iter().map(|d| d.load(Relaxed)).sum();
 
     let old = previous.unwrap_or_default();
+    // A pin and a note belong to a version. It may be the current one, or come back from the old ones.
+    let same = if old.sha.as_ref() == Some(&info.sha) {
+        Some((old.pinned, old.note))
+    } else {
+        versions::list(dir).into_iter().find(|v| v.sha == info.sha).map(|v| (v.meta.pinned, v.meta.note))
+    };
+    let (pinned, note) = same.unwrap_or_default();
     let meta = Meta {
         repo_id: info.id,
         revision,
@@ -622,6 +699,9 @@ fn plan(
         incomplete: true,
         mixed: false,
         kept_at: None,
+        pinned: pinned || wish.pinned,
+        note,
+        keep: wish.keep.or(old.keep.filter(|_| old.incomplete)),
         files: old.files,
         extra: old.extra,
     };
@@ -650,6 +730,35 @@ fn plan(
 
 fn records(files: &[RepoFile]) -> BTreeMap<String, FileRecord> {
     files.iter().map(|f| (f.path.clone(), FileRecord::from(f))).collect()
+}
+
+impl Changes {
+    fn between(old: &BTreeMap<String, FileRecord>, job: &Job) -> Self {
+        let mut changes = Self {
+            sha: job.sha.clone(),
+            known: !old.is_empty(),
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+            download_bytes: job.needed_bytes,
+        };
+        if !changes.known {
+            return changes;
+        }
+        let new = records(&job.files);
+        for (path, record) in &new {
+            let before = old.get(path);
+            let change = Change { path: path.clone(), size: record.size, old_size: before.map(|r| r.size) };
+            match before {
+                None => changes.added.push(change),
+                Some(before) if before != record => changes.changed.push(change),
+                Some(_) => {}
+            }
+        }
+        let gone = old.iter().filter(|(path, _)| !new.contains_key(*path));
+        changes.removed = gone.map(|(path, r)| Change { path: path.clone(), size: r.size, old_size: None }).collect();
+        changes
+    }
 }
 
 /// Bytes already on disk, per file.
@@ -702,8 +811,10 @@ impl Run {
         }
         let mut kept = None;
         if let Some(old) = previous.as_ref().filter(|old| old.sha != meta.sha) {
-            let wanted = jobs.config.keep_versions != Some(0) && versions::worth_keeping(old);
-            if wanted && versions::loses_files(&old.files, &records(&job.files)) {
+            let wanted = old.pinned || meta.keep.unwrap_or(jobs.config.keep_versions != Some(0));
+            // Nobody misses a version whose files are all in the new one, unless they marked it.
+            let missed = old.pinned || old.note.is_some() || versions::loses_files(&old.files, &records(&job.files));
+            if wanted && missed && versions::worth_keeping(old) {
                 kept = Some(versions::keep(&dir, old)?);
             }
             meta.mixed = true;
@@ -832,14 +943,16 @@ impl Run {
         let ended = !self.jobs.closing.is_cancelled(); // at shutdown it's only interrupted
         let untouched = ended && !self.changed.load(Relaxed);
 
+        let choice = meta.keep;
         if result.is_ok() {
+            meta.keep = None;
             meta.incomplete = false;
             meta.mixed = false;
             meta.downloaded_at = Some(now());
             let files = records(&self.job.files);
-            // Files that left the repo go, if an old version holds them. Otherwise they stay, but
-            // are no longer checked.
-            versions::remove_dropped(dir, &meta.files, &files);
+            // Files that left the repo go, if an old version holds them or someone chose to replace
+            // the old version. Otherwise they stay, but are no longer checked.
+            versions::remove_dropped(dir, &meta.files, &files, choice == Some(false));
             versions::share_repaired(dir, &self.job.again, &files);
             meta.files = files;
         } else if untouched
@@ -864,7 +977,8 @@ impl Run {
             storage::clean_parts(dir);
             versions::drop_duplicate(dir, &meta);
             if let Some(limit) = self.jobs.config.keep_versions {
-                versions::prune(dir, limit);
+                // A version someone chose to keep outlasts the update, even with KEEP_VERSIONS=0.
+                versions::prune(dir, if choice.is_some() { limit.max(1) } else { limit });
             }
         } else if let Err(err) = saved {
             tracing::warn!("can't write to {}: {err}", dir.display());

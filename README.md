@@ -12,7 +12,7 @@ Hoard runs in Docker on your home server or NAS. Search Hugging Face, pick exact
 
 - **Pick only the files you need.** A GGUF repo can hold 40 GB of quantizations when you want one 2 GB file. Hoard preselects a sensible one (Q4_K_M) and shows the total before you download.
 - **Keep track of it all.** Size, format, license and revision of every model, update checks, and free disk space.
-- **Nothing gets lost.** Updating a model keeps the version you had, and you can go back to it offline. The model card and license are always saved along. Models that vanish from Hugging Face are flagged, so you know which copies are precious.
+- **Nothing gets lost.** Updating a model keeps the version you had, and you can go back to it offline. Pin the versions you rely on. The model card and license are always saved along. Models that vanish from Hugging Face are flagged, so you know which copies are precious.
 - **Use it from any device.** It's a web page, so it works from a phone, with no SSH needed.
 - **Safe to interrupt, safe to keep.** Downloads resume from the exact byte after a stop, a crash or a lost connection. Every file is verified before it lands on your shelf, and can be checked again years later, offline.
 - **One shelf for every computer.** transformers, llama.cpp and other programs on your network can load models from Hoard as if it were Hugging Face, at the speed of your network and without internet.
@@ -55,7 +55,7 @@ All settings go in `.env`. Only `PUID`/`PGID` are required.
 | `BIND_ADDRESS` / `PORT` | `0.0.0.0` / `8080` | Where Hoard listens. See [Security](#security). |
 | `MAX_PARALLEL_DOWNLOADS` | `2` | Downloads that run at once; the rest wait in a queue. |
 | `MIN_FREE_GB` | `2` | Space always kept free on the models disk. Downloads that would use it are refused. |
-| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. |
+| `KEEP_VERSIONS` | `all` | Old versions kept per model when you update it: `all`, or a number. `0` replaces the old files. You can choose otherwise at each update, and pinned versions always stay. |
 | `CHECK_EVERY_HOURS` | `24` | How often Hoard asks Hugging Face about updates and removed models. `0` means only when you press the button. |
 
 Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-compose.yml` to use another folder. `./config` holds the saved token, the download list and what Hugging Face last said about your models, so keep it out of any shared folder.
@@ -64,13 +64,15 @@ Models are saved to `/srv/models`; change the first `volumes:` entry in `docker-
 
 **Browse.** Trending models load right away. Search, filter by task, or paste a repo id like `Qwen/Qwen2.5-7B-Instruct`. Models you already have are tagged *on your shelf*.
 
-**Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk. The model card and license are always included.
+**Pick files.** Click a model to see its weights and configs. Choose a preset (everything, safetensors + configs, one GGUF quantization, configs only) or type a pattern like `*Q5_K_M*`. The footer shows the total size and the free space on disk. The model card and license are always included. **Other versions** lets you pick another branch or an older commit instead of the newest one.
 
 **Download.** The Downloads tab shows progress, speed and time left. Two downloads run at a time and the rest wait their turn. If the connection drops, Hoard retries by itself (after 15 s, 1 min and 5 min). After a restart or power cut, unfinished downloads continue on their own. **Stop** keeps what's there, and **Resume** continues from the same byte.
 
-**Library.** Click a row to see its files. Hoard asks once a day whether there's a newer revision (↻ asks right away), and **Update** fetches it with the same file selection. **Check files** compares every file with Hugging Face's checksums (saved with the model, so it works offline), and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
+**Library.** Click a row to see its files. Hoard asks once a day whether there's a newer revision (↻ asks right away), and **Update** shows what changed and how much there is to download, then fetches it with the same file selection. **Check files** compares every file with Hugging Face's checksums (saved with the model, so it works offline), and offers to download any damaged or missing ones again. A model whose download didn't finish is tagged *unfinished*, with a **Resume** button. Folders you copy in by hand show up too, tagged *added by hand*. A symlink to a folder elsewhere works like a model; deleting it removes only the link.
 
-**Old versions.** An update keeps the version you had. Open the model to see its old versions, go back to one (no internet needed), or delete it. Files that didn't change are stored only once, so a version takes only the space of what's different. Each one is a complete folder, `<model>/.hoard-versions/<commit>/`, that other programs can load. Don't edit model files in place: an unchanged file is the same file in every version. Set `KEEP_VERSIONS` to limit how many are kept.
+**Old versions.** An update keeps the version you had, unless you untick that when you update. Open the model to see its old versions, go back to one (no internet needed), or delete it. Files that didn't change are stored only once, so a version takes only the space of what's different. Each one is a complete folder, `<model>/.hoard-versions/<commit>/`, that other programs can load. Don't edit model files in place: an unchanged file is the same file in every version. Set `KEEP_VERSIONS` to limit how many are kept.
+
+**Pins and notes.** Pin a version (the pin icon) and Hoard never deletes it by itself, whatever `KEEP_VERSIONS` says. While the pinned version is the current one, Hoard doesn't offer updates for the model either; unpin it to update. An older commit you picked yourself is pinned from the start. The pencil icon adds a note, like "works with my LoRA". Pins and notes stay with their version when you update or go back.
 
 **Gone from Hugging Face.** This tag means Hugging Face no longer has the model: it was deleted, taken down or made private. Your copy keeps working, and Hoard warns you before you delete it. A renamed model is tagged *renamed* and still gets updates.
 

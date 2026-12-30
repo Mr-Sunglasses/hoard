@@ -5,6 +5,7 @@ use std::{fs, sync::Arc};
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
@@ -45,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(|| async { ok() }))
         .route("/api/search", get(search))
         .route("/api/repo", get(repo))
+        .route("/api/repo/history", get(repo_history))
         .route("/api/downloads", get(list_downloads).post(start_download))
         .route("/api/downloads/clear", post(clear_downloads))
         .route("/api/downloads/{id}", delete(stop_download))
@@ -52,11 +54,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/library/{name}", delete(delete_model))
         .route("/api/library/{name}/files", get(model_files))
         .route("/api/library/{name}/check", get(check_update))
+        .route("/api/library/{name}/changes", get(update_changes))
         .route("/api/library/{name}/update", post(update_model))
         .route("/api/library/{name}/verify", get(check_status).post(check_files))
         .route("/api/library/{name}/repair", post(repair))
         .route("/api/library/{name}/versions", get(list_versions))
-        .route("/api/library/{name}/versions/{sha}", delete(delete_version))
+        .route("/api/library/{name}/versions/{sha}", delete(delete_version).put(annotate_version))
         .route("/api/library/{name}/versions/{sha}/restore", post(restore_version))
         .route("/api/settings/token", get(token_status).put(save_token).delete(remove_token))
         // Everything else may be another program asking for a model.
@@ -134,9 +137,9 @@ async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) 
     let Query(params) = params?;
     let info = app.hub.model_info(params.repo_id.trim(), or_main(&params.revision)).await?;
     let (shelf, id) = (app.shelf.clone(), info.id.clone());
-    let in_library = blocking(move || {
+    let ours = blocking(move || {
         let dir = shelf.models_dir.join(shelf.folder_of(&id));
-        Ok(storage::read_meta(&dir).is_some_and(|m| m.repo_id == id && !m.incomplete))
+        Ok(storage::read_meta(&dir).filter(|m| m.repo_id == id))
     })
     .await?;
     let files: Vec<_> = info
@@ -157,9 +160,19 @@ async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) 
         "downloads": info.downloads,
         "likes": info.likes,
         "files": files,
-        "in_library": in_library,
+        "in_library": ours.as_ref().is_some_and(|m| !m.incomplete),
+        "local_sha": ours.as_ref().and_then(|m| m.sha.as_deref()),
+        "local_pinned": ours.as_ref().is_some_and(|m| m.pinned),
         "security": info.security,
     })))
+}
+
+/// The versions of a repo someone could download.
+async fn repo_history(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) -> Result<Json<Value>> {
+    let Query(params) = params?;
+    let repo_id = params.repo_id.trim();
+    let (refs, commits) = tokio::try_join!(app.hub.refs(repo_id), app.hub.commits(repo_id, or_main(&params.revision)))?;
+    Ok(Json(json!({ "refs": refs, "commits": commits })))
 }
 
 // ---------- downloads ----------
@@ -167,7 +180,12 @@ async fn repo(State(app): S, params: Result<Query<RepoParams>, QueryRejection>) 
 #[derive(Deserialize)]
 struct DownloadRequest {
     repo_id: String,
+    /// The branch to follow.
     revision: Option<String>,
+    /// An exact commit of it. The model stays there until it's unpinned.
+    commit: Option<String>,
+    /// Keep the version this replaces? KEEP_VERSIONS decides if it's left out.
+    keep: Option<bool>,
     /// Exact file paths or patterns; None means the whole repo.
     include: Option<Vec<String>>,
 }
@@ -175,16 +193,23 @@ struct DownloadRequest {
 async fn start_download(State(app): S, body: Result<Json<DownloadRequest>, JsonRejection>) -> Result<Json<JobView>> {
     let Json(request) = body?;
     let revision = or_main(request.revision.as_deref().unwrap_or("")).to_owned();
+    let commit = request.commit.as_deref().map(str::trim).filter(|commit| !commit.is_empty());
+    if commit.is_some_and(|commit| !versions::is_sha(commit)) {
+        return Err(Error::bad_request("A commit is made of the digits 0-9 and the letters a-f"));
+    }
     let request = jobs::Request {
         repo_id: request.repo_id.trim(),
-        folder: None,
         revision: &revision,
         include: request.include,
-        pin: None,
-        again: Vec::new(),
+        commit,
+        pinned: commit.is_some(),
+        keep: request.keep,
+        ..jobs::Request::default()
     };
     let job = app.jobs.start(request).await?;
-    app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    if commit.is_none() {
+        app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    }
     Ok(Json(job))
 }
 
@@ -239,6 +264,7 @@ async fn library(State(app): S, params: Result<Query<LibraryParams>, QueryReject
         Ok(Json(json!({
             "models_dir": app.config.models_dir.to_string_lossy(),
             "models": models,
+            "keep_versions": app.config.keep_versions,
             "disk": app.shelf.disk()?,
             "problems": app.shelf.setup_problems(),
         })))
@@ -269,19 +295,49 @@ async fn check_update(State(app): S, Path(name): Path<String>) -> Result<Json<Va
     Ok(Json(app.upstream.check(&name, &meta).await?))
 }
 
+/// What an update would change, so people can decide whether they want it.
+async fn update_changes(State(app): S, Path(name): Path<String>) -> Result<Json<Value>> {
+    let mut meta = managed_meta(&app, name.clone()).await?;
+    meta.revision = or_main(&meta.revision).to_owned();
+    let (repo_id, local) = (meta.repo_id.clone(), meta.sha.clone());
+    let changes = app.jobs.preview(&name, meta).await?;
+    // Nice to have, so not worth failing for.
+    let mut commits = app.hub.commits(&repo_id, &changes.sha).await.unwrap_or_default();
+    commits.truncate(commits.iter().position(|c| Some(&c.sha) == local.as_ref()).unwrap_or(commits.len()));
+    let mut answer = json!(changes);
+    answer["commits"] = json!(commits);
+    Ok(Json(answer))
+}
+
+#[derive(Default, Deserialize)]
+struct UpdateRequest {
+    /// Keep the version this replaces? KEEP_VERSIONS decides if it's left out.
+    keep: Option<bool>,
+}
+
 /// Fetch the newest revision, or the missing files of an unfinished model.
-async fn update_model(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>> {
+async fn update_model(State(app): S, Path(name): Path<String>, body: Bytes) -> Result<Json<JobView>> {
+    // The body is optional, whatever the Content-Type says.
+    let UpdateRequest { keep } = match &body[..] {
+        [] => UpdateRequest::default(),
+        json => serde_json::from_slice(json).map_err(|e| Error::bad_request(format!("Unreadable request: {e}")))?,
+    };
     let meta = managed_meta(&app, name.clone()).await?;
+    // Finish a pinned version as it is, rather than going on to the newest.
+    let commit = meta.sha.as_deref().filter(|_| meta.pinned && meta.incomplete);
     let request = jobs::Request {
         repo_id: &meta.repo_id,
         folder: Some(&name),
         revision: or_main(&meta.revision),
         include: meta.include,
-        pin: None,
-        again: Vec::new(),
+        commit,
+        keep,
+        ..jobs::Request::default()
     };
     let job = app.jobs.start(request).await?;
-    app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    if commit.is_none() {
+        app.upstream.note(&job.name, &job.repo_id, &job.revision, &job.sha).await;
+    }
     Ok(Json(job))
 }
 
@@ -310,8 +366,9 @@ async fn repair(State(app): S, Path(name): Path<String>) -> Result<Json<JobView>
         folder: Some(&name),
         revision: or_main(&meta.revision),
         include: meta.include,
-        pin: meta.sha.as_deref(),
+        commit: meta.sha.as_deref(),
         again: check.problems.into_iter().map(|p| p.path).collect(),
+        ..jobs::Request::default()
     };
     Ok(Json(app.jobs.start(request).await?))
 }
@@ -342,26 +399,47 @@ async fn list_versions(State(app): S, Path(name): Path<String>) -> Result<Json<V
 
 /// Make an old version the current one. Works offline.
 async fn restore_version(State(app): S, Path((name, sha)): Path<(String, String)>) -> Result<Json<Value>> {
-    change_versions(app, name, move |dir| versions::restore(dir, &sha)).await
+    let restored = change_versions(&app, name.clone(), move |dir| versions::restore(dir, &sha)).await;
+    app.checks.forget(&name); // also if it stopped halfway
+    restored.map(|()| ok())
 }
 
 async fn delete_version(State(app): S, Path((name, sha)): Path<(String, String)>) -> Result<Json<Value>> {
-    change_versions(app, name, move |dir| versions::delete(dir, &sha)).await
+    change_versions(&app, name, move |dir| versions::delete(dir, &sha)).await?;
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct Annotation {
+    pinned: Option<bool>,
+    /// Empty removes it.
+    note: Option<String>,
+}
+
+/// Pin the current or an old version, or write a note on it.
+async fn annotate_version(
+    State(app): S,
+    Path((name, sha)): Path<(String, String)>,
+    body: Result<Json<Annotation>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let Json(Annotation { pinned, note }) = body?;
+    change_versions(&app, name, move |dir| versions::annotate(dir, &sha, pinned, note.as_deref())).await?;
+    Ok(ok())
 }
 
 async fn change_versions(
-    app: Arc<App>,
+    app: &Arc<App>,
     name: String,
     change: impl FnOnce(&std::path::Path) -> Result<()> + Send + 'static,
-) -> Result<Json<Value>> {
+) -> Result<()> {
     let dir = storage::existing_model_dir(&app.config.models_dir, &name)?;
     let claim = app.claims.claim(&name, Use::Versions)?;
+    let shelf = app.shelf.clone();
     blocking(move || {
         let _claim = claim;
         let result = change(&dir);
-        app.shelf.forget(&name);
-        app.checks.forget(&name);
-        result.map(|()| ok())
+        shelf.forget(&name);
+        result
     })
     .await
 }

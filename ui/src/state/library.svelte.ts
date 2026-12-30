@@ -1,10 +1,10 @@
 // The models on the shelf, and what we know about each: updates and file checks.
 
 import { api, errorText } from "../lib/api.ts";
-import type { Disk, FileCheck, FileEntry, Model, Shelf, Upstream, Version } from "../lib/types.ts";
+import type { Changes, Disk, FileCheck, FileEntry, Model, Shelf, Upstream, Version } from "../lib/types.ts";
 import { downloads } from "./downloads.svelte.ts";
 
-export type Update = "checking" | "gone" | "available" | "current" | { error: string };
+export type Update = "checking" | "gone" | "available" | "held" | "current" | { error: string };
 
 const CHECK_POLL_MS = 1000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -20,6 +20,8 @@ class Library {
   dir = $state("");
   /** Folders the server can't write to. */
   problems = $state.raw<string[]>([]);
+  /** Does an update keep the version it replaces, if nobody says otherwise? */
+  keepsVersions = $state(true);
   /** Update checks made on this page, by folder name. What they found is in the model's `upstream`. */
   private asked = $state<Record<string, "checking" | "done" | { error: string }>>({});
   /** By folder name. */
@@ -36,6 +38,7 @@ class Library {
       this.disk = shelf.disk;
       this.dir = shelf.models_dir;
       this.problems = shelf.problems;
+      this.keepsVersions = shelf.keep_versions !== 0;
       this.error = "";
       this.loaded = true;
     } catch (error) {
@@ -66,7 +69,7 @@ class Library {
     if (asked && asked !== "done") return asked;
     if (model.upstream?.gone_since) return "gone";
     if (model.incomplete) return undefined;
-    if (model.upstream?.update_available) return "available";
+    if (model.upstream?.update_available) return model.pinned ? "held" : "available";
     return asked && "current";
   }
 
@@ -82,9 +85,14 @@ class Library {
     };
   }
 
+  /** What an update would change. */
+  changes(name: string) {
+    return api.get<Changes>(url(name, "/changes"));
+  }
+
   /** Fetch the newest version, or the rest of an unfinished download. */
-  async update(name: string) {
-    await api.post(url(name, "/update"));
+  async update(name: string, keep?: boolean) {
+    await api.post(url(name, "/update"), { keep });
     this.filesWillChange(name);
   }
 
@@ -109,7 +117,13 @@ class Library {
     this.filesWillChange(name);
   }
 
-  // ---------- old versions ----------
+  // ---------- versions ----------
+
+  /** Pin a version, or write a note on it. */
+  async annotate(name: string, sha: string, what: { pinned?: boolean; note?: string }) {
+    await api.put(url(name, `/versions/${sha}`), what);
+    await this.load();
+  }
 
   versions(name: string) {
     return api.get<Version[]>(url(name, "/versions"));
