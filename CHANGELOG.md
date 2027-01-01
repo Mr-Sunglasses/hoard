@@ -2,7 +2,7 @@
 
 Notable changes to Hoard. Versions follow [semantic versioning](https://semver.org/).
 
-## [1.0.0] - not released yet
+## [1.0.0] - 2027-01-02
 
 The first release with published images.
 
